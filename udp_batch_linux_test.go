@@ -6,11 +6,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestUDPBatchSenderSendmmsg(t *testing.T) {
@@ -20,7 +24,7 @@ func TestUDPBatchSenderSendmmsg(t *testing.T) {
 	client := listenUDPTestSocket(t)
 	defer client.Close()
 
-	sender := newUDPBatchSender(client)
+	sender := newUDPBatchSender(client, false)
 
 	dst := server.LocalAddr().(*net.UDPAddr)
 	packetCount := maxUDPSendBatch*2 + 3
@@ -54,15 +58,142 @@ func TestUDPBatchSenderSendmmsg(t *testing.T) {
 	}
 }
 
-func TestCopyPendingPackets(t *testing.T) {
-	got := copyPendingPackets([]udpPacket{
-		{data: []byte{1, 2}},
-		{data: []byte{3}},
-	}, []byte{4, 5})
+func TestGSOControlMessageRoundTrip(t *testing.T) {
+	for _, seg := range []int{1, 1420, 1472, 8192, 65535} {
+		control := appendGSOSize(nil, seg)
 
-	want := []byte{1, 2, 3, 4, 5}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("copyPendingPackets = %v, want %v", got, want)
+		hdr, data, rest, err := unix.ParseOneSocketControlMessage(control)
+		if err != nil {
+			t.Fatalf("seg=%d: parse: %v", seg, err)
+		}
+		if hdr.Level != unix.SOL_UDP || hdr.Type != unix.UDP_SEGMENT {
+			t.Fatalf("seg=%d: unexpected header level=%d type=%d", seg, hdr.Level, hdr.Type)
+		}
+		if len(data) < 2 {
+			t.Fatalf("seg=%d: control data too short: %d", seg, len(data))
+		}
+		if got := int(binary.NativeEndian.Uint16(data[:2])); got != seg {
+			t.Fatalf("seg=%d: round-tripped %d", seg, got)
+		}
+		if len(rest) != 0 {
+			t.Fatalf("seg=%d: %d trailing bytes", seg, len(rest))
+		}
+	}
+}
+
+func TestGSOSizeFromOOB(t *testing.T) {
+	if got := gsoSizeFromOOB(nil); got != 0 {
+		t.Fatalf("empty OOB = %d, want 0", got)
+	}
+	// The kernel reports received coalescing as UDP_GRO, not UDP_SEGMENT.
+	gro := appendGROSize(nil, 1400)
+	if got := gsoSizeFromOOB(gro); got != 1400 {
+		t.Fatalf("GRO size = %d, want 1400", got)
+	}
+	// A UDP_SEGMENT message (send-side only) must not be mistaken for GRO.
+	if got := gsoSizeFromOOB(appendGSOSize(nil, 1400)); got != 0 {
+		t.Fatalf("send-side control parsed as GRO size %d, want 0", got)
+	}
+	// Two control messages: the GRO one must still be found.
+	combined := appendGROSize(appendGSOSize(nil, 1), 1472)
+	if got := gsoSizeFromOOB(combined); got != 1472 {
+		t.Fatalf("GRO size from combined OOB = %d, want 1472", got)
+	}
+}
+
+// TestCoalesceGroupsRuns checks that same-sized packets for one peer collapse
+// into a single UDP_SEGMENT message and that a size change breaks the run.
+func TestCoalesceGroupsRuns(t *testing.T) {
+	conn := listenUDPTestSocket(t)
+	defer conn.Close()
+
+	sender := newUDPBatchSender(conn, true)
+	dst := conn.LocalAddr().(*net.UDPAddr)
+
+	mk := func(n int, b byte) udpPacket {
+		return udpPacket{data: bytes.Repeat([]byte{b}, n), addr: dst}
+	}
+	packets := []udpPacket{
+		mk(1420, 1), mk(1420, 2), mk(1420, 3), // one run
+		mk(100, 4),             // too small to pair with 1420
+		mk(100, 5), mk(100, 6), // another run
+	}
+
+	msgs, counts := sender.coalesce(packets)
+	if len(msgs) != 2 {
+		t.Fatalf("coalesce produced %d messages, want 2", len(msgs))
+	}
+	if want := []int{3, 3}; !slices.Equal(counts, want) {
+		t.Fatalf("counts = %v, want %v", counts, want)
+	}
+	for _, m := range msgs {
+		if len(m.OOB) == 0 && len(m.Buffers[0]) > 100 {
+			t.Fatalf("coalesced message has no UDP_SEGMENT control")
+		}
+	} // The first message must concatenate the three payloads in order.
+	first := msgs[0].Buffers[0]
+	if len(first) != 3*1420 {
+		t.Fatalf("first message length = %d, want %d", len(first), 3*1420)
+	}
+	for i := 0; i < 3; i++ {
+		if first[i*1420] != byte(i+1) {
+			t.Fatalf("segment %d starts with %d, want %d", i, first[i*1420], i+1)
+		}
+	}
+	if got := udpSegmentSize(msgs[0].OOB); got != 1420 {
+		t.Fatalf("first message segment size = %d, want 1420", got)
+	}
+}
+
+// TestUDPBatchSenderGSOEndToEnd sends mixed-sized packets through the real
+// sendmmsg path and verifies the receiver sees exactly the original datagrams.
+func TestUDPBatchSenderGSOEndToEnd(t *testing.T) {
+	server := listenUDPTestSocket(t)
+	defer server.Close()
+	client := listenUDPTestSocket(t)
+	defer client.Close()
+
+	sender := newUDPBatchSender(client, true)
+	dst := server.LocalAddr().(*net.UDPAddr)
+
+	var packets []udpPacket
+	for i := 0; i < 40; i++ {
+		size := 1420
+		if i%10 == 9 {
+			size = 400
+		}
+		data := make([]byte, size)
+		for j := range data {
+			data[j] = byte(i)
+		}
+		packets = append(packets, udpPacket{data: data, addr: dst})
+	}
+
+	n, err := sender.WriteBatch(packets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != len(packets) {
+		t.Fatalf("WriteBatch sent %d, want %d", n, len(packets))
+	}
+
+	if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// Datagrams arrive individually: UDP_SEGMENT is reassembled by the kernel
+	// before delivery, so the receiver must see one datagram per packet.
+	buf := make([]byte, 1<<16)
+	for i := range packets {
+		got, _, err := server.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("packet %d: %v", i, err)
+		}
+		if got != len(packets[i].data) {
+			t.Fatalf("packet %d length = %d, want %d", i, got, len(packets[i].data))
+		}
+		if buf[0] != byte(i) || buf[got-1] != byte(i) {
+			t.Fatalf("packet %d content corrupted", i)
+		}
 	}
 }
 
@@ -73,7 +204,7 @@ func TestUDPBatchReceiverRecvmmsg(t *testing.T) {
 	client := listenUDPTestSocket(t)
 	defer client.Close()
 
-	receiver := newUDPBatchReceiver(server)
+	receiver := newUDPBatchReceiver(server, false, 0)
 
 	dst := server.LocalAddr().(*net.UDPAddr)
 	packetCount := maxUDPRecvBatch + 3 // more than one batch to exercise reuse

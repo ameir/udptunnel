@@ -51,6 +51,8 @@ import (
 	"os/signal"
 	"path"
 	"runtime/debug"
+	"runtime/pprof"
+	"sync"
 	"syscall"
 	"time"
 
@@ -97,14 +99,36 @@ type TunnelConfig struct {
 	// The default value is 30.
 	HeartbeatInterval *uint
 
-	// DisableGsoGro disables Generic Segmentation Offload (GSO) and
-	// Generic Receive Offload (GRO) on the TUN device. When enabled
-	// (the default), the kernel may deliver large super-packets that
-	// are transparently segmented/reassembled by the tunnel library.
+	// DisableGsoGro disables Generic Segmentation Offload (GSO) and Generic
+	// Receive Offload (GRO) on the outer UDP socket. When enabled (the
+	// default), runs of equally sized packets for one peer are sent as a
+	// single UDP_SEGMENT super-packet, and the peer's coalesced datagrams are
+	// accepted with UDP_GRO.
 	//
-	// Disable this if you encounter compatibility issues with the
-	// TUN device or specific Linux kernel versions.
+	// This is the single largest throughput knob: it replaces one sendmmsg
+	// entry per packet with one per run of up to 64 packets. The wire format
+	// is unchanged, because the kernel splits super-packets into ordinary
+	// datagrams before they reach the network.
+	//
+	// Disable this only if you encounter compatibility issues with a kernel
+	// that does not support UDP offloads.
 	DisableGsoGro bool
+
+	// MTU is the MTU of the tunnel device. The default is 1420, which is safe
+	// across tunnels and PPPoE. On a path with a 1500-byte MTU, 1472 is the
+	// maximum that avoids outer fragmentation (1500 - 20 IP - 8 UDP).
+	//
+	// This field is optional.
+	MTU int
+
+	// CPUProfile, when set, writes a pprof CPU profile to this path. It is a
+	// diagnostic aid for throughput tuning, not something to ship enabled.
+	CPUProfile string `json:",omitempty"`
+
+	// CPUProfileSeconds stops the CPU profile automatically after this many
+	// seconds, so a profile is flushed even if the process is killed. It is
+	// only meaningful together with CPUProfile.
+	CPUProfileSeconds int `json:",omitempty"`
 }
 
 func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() error) {
@@ -184,13 +208,16 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 	}
 
 	tunn = &tunnel{
-		server:        serverMode,
-		tunDevName:    config.TunnelDevice,
-		tunLocalAddr:  config.TunnelAddress,
-		netAddr:       config.NetworkAddress,
-		beatInterval:  time.Second * time.Duration(*config.HeartbeatInterval),
-		disableGsoGro: config.DisableGsoGro,
-		log:           logger,
+		cpuProfile:        config.CPUProfile,
+		cpuProfileSeconds: config.CPUProfileSeconds,
+		server:            serverMode,
+		tunDevName:        config.TunnelDevice,
+		tunLocalAddr:      config.TunnelAddress,
+		tunMTU:            config.MTU,
+		netAddr:           config.NetworkAddress,
+		beatInterval:      time.Second * time.Duration(*config.HeartbeatInterval),
+		disableGsoGro:     config.DisableGsoGro,
+		log:               logger,
 	}
 	return tunn, logger, closer
 }
@@ -229,6 +256,30 @@ func main() {
 	}
 	tunn, logger, closer := loadConfig(os.Args[1])
 	defer closer()
+
+	if tunn.cpuProfile != "" {
+		f, err := os.Create(tunn.cpuProfile)
+		if err != nil {
+			logger.Fatalf("unable to create CPU profile: %v", err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			logger.Fatalf("unable to start CPU profile: %v", err)
+		}
+		var stopOnce sync.Once
+		stopProfile := func() {
+			stopOnce.Do(func() {
+				pprof.StopCPUProfile()
+				f.Close()
+				logger.Printf("wrote CPU profile to %s", tunn.cpuProfile)
+			})
+		}
+		defer stopProfile()
+		// Stopping from a timer means the profile is flushed even when the
+		// process is killed rather than shut down cleanly.
+		if tunn.cpuProfileSeconds > 0 {
+			time.AfterFunc(time.Duration(tunn.cpuProfileSeconds)*time.Second, stopProfile)
+		}
+	}
 
 	// Setup signal handler to initiate shutdown.
 	ctx, cancel := context.WithCancel(context.Background())

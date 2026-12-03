@@ -7,7 +7,6 @@ package main
 import (
 	"context"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"net"
 	"net/netip"
@@ -19,8 +18,19 @@ import (
 	"time"
 
 	"github.com/libp2p/go-reuseport"
-	tun "github.com/sina-ghaderi/tunnel"
+	"golang.zx2c4.com/wireguard/tun"
 )
+
+// virtioNetHdrLen is the size of struct virtio_net_hdr. The TUN device uses it
+// to carry offload metadata (GSO type, segment size, checksum offsets) in front
+// of each packet. Our own buffers reserve this much headroom so the library can
+// write the header in place.
+const virtioNetHdrLen = 10
+
+// minTunBatch is the fallback batch size when a device reports one that cannot
+// be used (a non-positive value). Real Linux devices report 128 with virtio
+// headers, or 1 without them.
+const minTunBatch = 1
 
 type logger interface {
 	Fatalf(string, ...interface{})
@@ -28,12 +38,15 @@ type logger interface {
 }
 
 type tunnel struct {
-	server        bool
-	tunDevName    string
-	tunLocalAddr  string
-	netAddr       string
-	beatInterval  time.Duration
-	disableGsoGro bool
+	server            bool
+	tunDevName        string
+	tunLocalAddr      string
+	tunMTU            int
+	netAddr           string
+	beatInterval      time.Duration
+	disableGsoGro     bool
+	cpuProfile        string
+	cpuProfileSeconds int
 
 	log logger
 
@@ -62,13 +75,15 @@ func (discardLogger) Printf(string, ...interface{}) {}
 const serverClientStaleTimeout = 90 * time.Second
 const pingPrefix = "ping|"
 
-// ipPacket is an IP packet. The slice is the packet data.
+// defaultTunnelMTU leaves room for the outer IPv4 and UDP headers on a 1500-byte
+// path (1500 - 20 - 8 = 1472). 1420 is used by default because it is safe
+// across tunnels and PPPoE paths, and TunnelMTU raises it where the outer path
+// allows.
+const defaultTunnelMTU = 1420
 
 // run starts the VPN tunnel over UDP using the provided config and logger.
 // When the context is canceled, the function is guaranteed to block until
 // it is fully shutdown.
-//
-// The channels testReady and testDrop are only used for testing and may be nil.
 func (t *tunnel) run(ctx context.Context) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -89,24 +104,37 @@ func (t *tunnel) run(ctx context.Context) {
 		}()
 	}
 
+	mtu := t.tunMTU
+	if mtu <= 0 {
+		mtu = defaultTunnelMTU
+	}
+
 	// Create a new tunnel device (requires root privileges).
-	tunCfg := tun.Config{Name: t.tunDevName, DisableGsoGro: t.disableGsoGro}
-	iface, err := tun.New(tunCfg)
+	iface, err := tun.CreateTUN(t.tunDevName, mtu)
 	if err != nil {
 		t.log.Fatalf("error creating tun device: %v", err)
 	}
-	t.log.Printf("created tun device: %v", iface.Name())
+	name, err := iface.Name()
+	if err != nil {
+		t.log.Fatalf("error reading tun device name: %v", err)
+	}
+	t.log.Printf("created tun device: %v (mtu %d)", name, mtu)
 	defer iface.Close()
 
-	// Setup Linux IP properties. The MTU leaves room for the outer UDP/IP
-	// headers so tunneled packets usually avoid fragmentation.
-	if err := exec.Command("ip", "link", "set", "dev", iface.Name(), "mtu", "1420").Run(); err != nil {
-		t.log.Fatalf("ip link error: %v", err)
-	}
-	if err := exec.Command("ip", "addr", "add", t.tunLocalAddr+"/24", "dev", iface.Name()).Run(); err != nil {
+	// The device reports up/down/MTU changes on this channel. It must be
+	// drained or the listener goroutine blocks and shutdown stalls.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range iface.Events() {
+		}
+	}()
+
+	// Setup Linux IP properties.
+	if err := exec.Command("ip", "addr", "add", t.tunLocalAddr+"/24", "dev", name).Run(); err != nil {
 		t.log.Fatalf("ip addr error: %v", err)
 	}
-	if err := exec.Command("ip", "link", "set", "dev", iface.Name(), "up").Run(); err != nil {
+	if err := exec.Command("ip", "link", "set", "dev", name, "up").Run(); err != nil {
 		t.log.Fatalf("ip link error: %v", err)
 	}
 
@@ -133,8 +161,16 @@ func (t *tunnel) run(ctx context.Context) {
 	if err := sock.SetWriteBuffer(4 << 20); err != nil {
 		t.log.Printf("failed to set write buffer size: %v", err)
 	}
-	udpSender := newUDPBatchSender(sock)
-	udpReceiver := newUDPBatchReceiver(sock)
+
+	gsoEnabled := !t.disableGsoGro
+	if gsoEnabled {
+		if err := enableUDPGRO(sock); err != nil {
+			// UDP_GRO is a receive-side hint and only takes effect for datagrams
+			// the peer segmented. A failure here costs nothing, so keep going.
+			t.log.Printf("UDP_GRO unavailable: %v", err)
+		}
+	}
+	udpSender := newUDPBatchSender(sock, gsoEnabled)
 
 	// TODO(dsnet): We should drop root privileges at this point since the
 	// TUN device and UDP socket have been set up. However, there is no good
@@ -166,14 +202,11 @@ func (t *tunnel) run(ctx context.Context) {
 		// This single goroutine handles all periodic client-side tasks:
 		// 1. Resolves the server's DNS address to handle dynamic IP changes.
 		// 2. Sends periodic heartbeats (if configured) to maintain NAT state.
-		// DNS is cached and refreshed every 5 minutes. On send failure, the
-		// address is re-resolved immediately to handle IP changes.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			const dnsCacheInterval = 5 * time.Minute
 
-			// Cache the resolved address and when it was last resolved.
 			var cachedAddr *net.UDPAddr
 			var lastResolve time.Time
 
@@ -190,7 +223,6 @@ func (t *tunnel) run(ctx context.Context) {
 			}
 
 			sendHeartbeat := func() error {
-				// Re-resolve if cache is stale.
 				if cachedAddr == nil || time.Since(lastResolve) > dnsCacheInterval {
 					if err := resolve(); err != nil {
 						return err
@@ -203,9 +235,7 @@ func (t *tunnel) run(ctx context.Context) {
 				return nil
 			}
 
-			// Run once immediately.
 			if err := sendHeartbeat(); err != nil {
-				// Try a fresh resolve + retry once on initial failure.
 				if err := resolve(); err == nil {
 					_ = sendHeartbeat()
 				}
@@ -220,7 +250,6 @@ func (t *tunnel) run(ctx context.Context) {
 				case <-ticker.C:
 					if err := sendHeartbeat(); err != nil && !isDone(ctx) {
 						t.log.Printf("client heartbeat send error: %v", err)
-						// Force re-resolve on next attempt.
 						cachedAddr = nil
 					}
 				}
@@ -228,259 +257,283 @@ func (t *tunnel) run(ctx context.Context) {
 		}()
 	}
 
-	// Handle outbound traffic.
+	// Handle outbound traffic: TUN -> UDP.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		var parsedServerLocalTunIP net.IP
-
-		if t.server {
-			parsedServerLocalTunIP = net.ParseIP(t.tunLocalAddr)
-			if parsedServerLocalTunIP == nil {
-				t.log.Fatalf("failed to parse server's local tunnel IP: %s", t.tunLocalAddr)
-			}
-		}
-
-		buffer := make([]byte, 1<<18)
-		var overflow []byte
-		batch := make([]udpPacket, 0, maxUDPSendBatch)
-
-		// Flush after each TUN read; WriteBatch chunks internally, so this
-		// reduces socket syscalls without waiting to fill a batch.
-		flushBatch := func() (int, error) {
-			if len(batch) == 0 {
-				return 0, nil
-			}
-			return udpSender.WriteBatch(batch)
-		}
-
-		for {
-			n, err := iface.Read(buffer)
-			if err != nil {
-				if isDone(ctx) {
-					return
-				}
-				t.log.Printf("tun read error: %v; attempting to continue", err)
-				if errors.Is(err, os.ErrClosed) {
-					t.log.Printf("TUN device appears closed, exiting read goroutine: %v", err)
-					return
-				}
-				time.Sleep(time.Second)
-				continue
-			}
-
-			data := buffer[:n]
-			if len(overflow) > 0 {
-				// The GSO/GRO-aware TUN library may return multiple IP packets in
-				// one read. Keep any incomplete tail and prepend it to the next read.
-				data = append(overflow, data...)
-				overflow = nil
-			}
-
-			for len(data) > 0 {
-				if len(data) < 20 {
-					// TUN reads are packet-oriented; a tiny tail after parsing one or
-					// more complete IPv4 packets is not useful to retry and can be
-					// safely ignored.
-					t.log.Printf("ignoring short outbound packet tail: remaining=%d data=%s", len(data), hex.EncodeToString(data))
-					break
-				}
-				if data[0]>>4 != 4 {
-					t.log.Printf("dropping non-IPv4 outbound packet data: remaining=%d version=%d", len(data), data[0]>>4)
-					break
-				}
-				totalLen := int(binary.BigEndian.Uint16(data[2:4]))
-				if totalLen < 20 {
-					t.log.Printf("dropping malformed outbound IPv4 packet: totalLen=%d remaining=%d", totalLen, len(data))
-					break
-				}
-				if totalLen > len(data) {
-					t.log.Printf("buffering incomplete outbound IPv4 packet: totalLen=%d remaining=%d", totalLen, len(data))
-					// Copy because data points at the reusable TUN read buffer.
-					overflow = append(overflow[:0], data...)
-					break
-				}
-				pkt := data[:totalLen]
-				data = data[totalLen:]
-
-				var raddr *net.UDPAddr
-				if t.server {
-					proto := pkt[9]
-					if proto != tcp && proto != udp && proto != icmp {
-						continue
-					}
-					dstTunIP := net.IP(pkt[16:20])
-					if dstTunIP.Equal(parsedServerLocalTunIP) {
-						continue
-					}
-					raddrInterface, ok := t.tunnelIPtoClient.Load(ip4Key(dstTunIP))
-					if !ok {
-						continue
-					}
-					raddr = raddrInterface.(*net.UDPAddr)
-				} else {
-					proto := pkt[9]
-					if proto != tcp && proto != udp && proto != icmp {
-						continue
-					}
-					raddr = t.loadServerUDPAddr()
-					if raddr == nil {
-						continue
-					}
-				}
-
-				batch = append(batch, udpPacket{data: pkt, addr: raddr})
-			}
-
-			sent, err := flushBatch()
-			if err != nil {
-				if !isDone(ctx) {
-					t.log.Printf("net write error: %v", err)
-					time.Sleep(time.Second)
-				}
-				// WriteBatch should never report more sends than were requested,
-				// but clamp defensively so the retry slice below cannot panic.
-				if sent > len(batch) {
-					sent = len(batch)
-				}
-				// Preserve unsent batched packets as raw bytes before the next TUN
-				// read reuses buffer.
-				overflow = copyPendingPackets(batch[sent:], data)
-			}
-			batch = batch[:0]
-		}
+		t.forwardOutbound(ctx, iface, udpSender, protocolFilter, mtu)
 	}()
 
-	// Handle inbound traffic.
+	// Handle inbound traffic: UDP -> TUN.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-
-		// processDatagram applies the per-datagram inbound logic (heartbeat
-		// handling, client registration check, protocol filter) and returns the
-		// payload to forward to the TUN device, or nil if the datagram was
-		// consumed or dropped. The returned slice is only valid for the duration
-		// of this call (it aliases the read buffer), so callers must copy it if
-		// they need to retain it.
-		processDatagram := func(payload []byte, raddr *net.UDPAddr) []byte {
-			if t.server {
-				ipPkt := ipPacket(payload)
-
-				if ipPkt.Version() != 4 {
-					raddrStr := raddr.String()
-
-					// Heartbeats are deliberately non-IP control messages carried on
-					// the same UDP socket as tunneled packets.
-					if strings.HasPrefix(string(payload), pingPrefix) {
-						clientTunIP := strings.TrimPrefix(string(payload), pingPrefix)
-
-						parsedTunIP := net.ParseIP(clientTunIP)
-						// Reject malformed heartbeats so garbage can't pollute the
-						// tunnel-IP mapping or the logs.
-						if parsedTunIP == nil || parsedTunIP.To4() == nil {
-							t.log.Printf("ignoring heartbeat with invalid tunnel IP %q from %s", clientTunIP, raddrStr)
-							return nil
-						}
-						t.registerClientHeartbeat(clientTunIP, raddr)
-						return nil
-					}
-
-					t.log.Printf("Received non-IPv4 data packet from %s. Dropping.", raddrStr)
-					return nil
-				}
-			}
-
-			// In server mode, only accept tunneled data from a client that has
-			// registered itself with a heartbeat. This prevents arbitrary hosts
-			// from injecting packets into the tunnel network.
-			if t.server {
-				t.activeClientsMu.RLock()
-				_, ok := t.activeClients[raddr.AddrPort()]
-				t.activeClientsMu.RUnlock()
-				if !ok {
-					t.log.Printf("dropping inbound data from unregistered client: %s", raddr)
-					return nil
-				}
-			}
-
-			if protocolFilter.Filter(payload) {
-				t.log.Printf("dropping inbound packet rejected by protocol filter: bytes=%d protocol=%d", len(payload), ipPacket(payload).Protocol())
-				return nil
-			}
-
-			return payload
-		}
-
-		// groBuf accumulates the payloads that survive processDatagram so they
-		// can be handed to a single iface.Write. Concatenating multiple packets
-		// in one write is what lets the TUN library's GRO coalesce same-flow
-		// packets; with one packet per write it can never merge anything.
-		var groBuf []byte
-		for {
-			msgs, err := udpReceiver.readBatch()
-
-			// With a partial batch ReadBatch may return some datagrams alongside
-			// an error (e.g. a transient error partway through); process whatever
-			// arrived before deciding how to handle the error.
-			groBuf = groBuf[:0]
-			for i := range msgs {
-				msg := &msgs[i]
-				if msg.N <= 0 {
-					continue
-				}
-				raddr, ok := msg.Addr.(*net.UDPAddr)
-				if !ok || raddr == nil {
-					continue
-				}
-				payload := msg.Buffers[0][:msg.N]
-				if out := processDatagram(payload, raddr); out != nil {
-					groBuf = append(groBuf, out...)
-				}
-			}
-
-			// Deliver any accumulated packets to the TUN device. The library's
-			// virtioMakeGro coalesces same-flow packets within this single write;
-			// errors here don't corrupt later packets since each Write is
-			// independent.
-			if len(groBuf) > 0 {
-				nw, werr := iface.Write(groBuf)
-				if werr != nil {
-					if isDone(ctx) {
-						return
-					}
-					t.log.Printf("tun write error: %v", werr)
-				}
-				if nw < len(groBuf) && werr == nil {
-					// The library may accept a prefix of the concatenated packets
-					// and report the rest as an incomplete trailing packet. The
-					// consumed prefix was written; drop only the trailing remnant.
-					t.log.Printf("tun write accepted %d of %d inbound bytes; dropping trailing remnant", nw, len(groBuf))
-				}
-			}
-
-			if err != nil {
-				if isDone(ctx) {
-					return
-				}
-				if len(msgs) == 0 {
-					// Nothing was read; the error applies to the whole batch.
-					t.log.Printf("net read error: %v", err)
-					time.Sleep(time.Second)
-				} else {
-					// Some datagrams were read and processed; log but don't sleep,
-					// since data is still flowing.
-					t.log.Printf("net read error (partial batch): %v", err)
-				}
-				continue
-			}
-			if len(msgs) == 0 {
-				// ReadBatch returned 0 with no error. Avoid spinning.
-				time.Sleep(time.Second)
-			}
-		}
+		t.forwardInbound(ctx, iface, sock, protocolFilter)
 	}()
 
 	<-ctx.Done()
+}
+
+// forwardOutbound reads batches of packets from the TUN device and forwards
+// them over UDP, coalescing same-sized packets for one peer into a single
+// UDP_SEGMENT syscall.
+func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *udpBatchSender, pf *protocolFilter, mtu int) {
+	batch := tunBatchSize(iface)
+	var parsedServerLocalTunIP net.IP
+	if t.server {
+		parsedServerLocalTunIP = net.ParseIP(t.tunLocalAddr)
+		if parsedServerLocalTunIP == nil {
+			t.log.Fatalf("failed to parse server's local tunnel IP: %s", t.tunLocalAddr)
+		}
+		parsedServerLocalTunIP = parsedServerLocalTunIP.To4()
+	}
+
+	// Each buffer holds one packet. The TUN device splits GSO super-packets
+	// into individual packets for us, so a per-packet buffer of MTU bytes is
+	// enough.
+	readBufs := make([][]byte, batch)
+	sizes := make([]int, batch)
+	for i := range readBufs {
+		readBufs[i] = make([]byte, mtu)
+	}
+
+	packets := make([]udpPacket, 0, batch)
+	// pending holds packets that could not be sent, copied into memory we own
+	// because the read buffers are reused by the next Read.
+	var pending []udpPacket
+
+	send := func(pkts []udpPacket) []udpPacket {
+		sent, err := sender.WriteBatch(pkts)
+		if sent > len(pkts) {
+			sent = len(pkts)
+		}
+		if err == nil {
+			return pkts[sent:]
+		}
+		if !isDone(ctx) {
+			t.log.Printf("net write error: %v", err)
+		}
+		// Copy the unsent tail so it survives the next TUN read.
+		rest := pkts[sent:]
+		if len(rest) == 0 {
+			return nil
+		}
+		out := make([]udpPacket, len(rest))
+		for i, p := range rest {
+			data := make([]byte, len(p.data))
+			copy(data, p.data)
+			out[i] = udpPacket{data: data, addr: p.addr}
+		}
+		return out
+	}
+
+	for {
+		if len(pending) > 0 {
+			pending = send(pending)
+			if len(pending) > 0 {
+				// Back off rather than spinning while the socket is congested.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+				continue
+			}
+		}
+
+		n, err := iface.Read(readBufs, sizes, 0)
+		if err != nil {
+			if isDone(ctx) {
+				return
+			}
+			if errors.Is(err, os.ErrClosed) {
+				return
+			}
+			t.log.Printf("tun read error: %v; attempting to continue", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+
+		packets = packets[:0]
+		for i := 0; i < n; i++ {
+			pkt := readBufs[i][:sizes[i]]
+			if len(pkt) < 20 || pkt[0]>>4 != 4 {
+				continue
+			}
+			proto := pkt[9]
+			if proto != tcp && proto != udp && proto != icmp {
+				continue
+			}
+
+			var raddr *net.UDPAddr
+			if t.server {
+				dstTunIP := net.IP(pkt[16:20])
+				if dstTunIP.Equal(parsedServerLocalTunIP) {
+					continue
+				}
+				raddrInterface, ok := t.tunnelIPtoClient.Load(ip4Key(dstTunIP))
+				if !ok {
+					continue
+				}
+				raddr = raddrInterface.(*net.UDPAddr)
+			} else {
+				raddr = t.loadServerUDPAddr()
+				if raddr == nil {
+					continue
+				}
+			}
+			packets = append(packets, udpPacket{data: pkt, addr: raddr})
+		}
+
+		if len(packets) == 0 {
+			continue
+		}
+		if rest := send(packets); len(rest) > 0 {
+			pending = rest
+		}
+	}
+}
+
+// forwardInbound reads batches of datagrams from the UDP socket and writes them
+// to the TUN device in one call, letting the device coalesce same-flow packets
+// with GRO before it writes to the kernel.
+func (t *tunnel) forwardInbound(ctx context.Context, iface tun.Device, sock *net.UDPConn, pf *protocolFilter) {
+	batch := tunBatchSize(iface)
+	receiver := newUDPBatchReceiver(sock, !t.disableGsoGro, virtioNetHdrLen)
+
+	// writeBufs collects the packet slices handed to one device Write. Each
+	// retains virtioNetHdrLen bytes of capacity in front, which the device uses
+	// to store the virtio header without moving the payload.
+	writeBufs := make([][]byte, 0, batch)
+
+	for {
+		msgs, err := receiver.readBatch()
+		receiver.resetArena()
+
+		writeBufs = writeBufs[:0]
+		for i := range msgs {
+			if msgs[i].N <= 0 {
+				continue
+			}
+			raddr, ok := msgs[i].Addr.(*net.UDPAddr)
+			if !ok || raddr == nil {
+				continue
+			}
+			for _, buf := range receiver.packets(msgs, i) {
+				pkt := buf[virtioNetHdrLen:]
+				if !t.acceptInbound(pkt, raddr, pf) {
+					continue
+				}
+				writeBufs = append(writeBufs, buf)
+				if len(writeBufs) == batch {
+					if werr := writeTunPacket(iface, writeBufs); werr != nil && !isDone(ctx) {
+						t.log.Printf("tun write error: %v", werr)
+					}
+					writeBufs = writeBufs[:0]
+				}
+			}
+		}
+
+		if len(writeBufs) > 0 {
+			if werr := writeTunPacket(iface, writeBufs); werr != nil {
+				if isDone(ctx) {
+					return
+				}
+				t.log.Printf("tun write error: %v", werr)
+			}
+			writeBufs = writeBufs[:0]
+		}
+
+		if err != nil {
+			if isDone(ctx) {
+				return
+			}
+			if len(msgs) == 0 {
+				t.log.Printf("net read error: %v", err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+				}
+			} else {
+				t.log.Printf("net read error (partial batch): %v", err)
+			}
+			continue
+		}
+		if len(msgs) == 0 {
+			// ReadBatch returned nothing and no error; avoid spinning.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}
+}
+
+// tunBatchSize reports how many packets the device accepts per Read/Write call,
+// clamping a nonsensical value to a usable minimum.
+func tunBatchSize(iface tun.Device) int {
+	n := iface.BatchSize()
+	if n < minTunBatch {
+		return minTunBatch
+	}
+	return n
+}
+
+// writeTunPacket hands bufs to the device. Each buffer begins virtioNetHdrLen
+// bytes of headroom before its packet data; the device writes the virtio header
+// into that space and then transmits from offset virtioNetHdrLen.
+func writeTunPacket(iface tun.Device, bufs [][]byte) error {
+	_, err := iface.Write(bufs, virtioNetHdrLen)
+	return err
+}
+
+// acceptInbound applies the per-packet inbound rules: heartbeat handling,
+// client registration, and the protocol filter. It reports whether the packet
+// should be written to the TUN device.
+func (t *tunnel) acceptInbound(payload []byte, raddr *net.UDPAddr, pf *protocolFilter) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	if t.server {
+		ipPkt := ipPacket(payload)
+		if ipPkt.Version() != 4 {
+			// Heartbeats are deliberately non-IP control messages carried on
+			// the same UDP socket as tunneled packets.
+			if strings.HasPrefix(string(payload), pingPrefix) {
+				clientTunIP := strings.TrimPrefix(string(payload), pingPrefix)
+				parsedTunIP := net.ParseIP(clientTunIP)
+				if parsedTunIP == nil || parsedTunIP.To4() == nil {
+					t.log.Printf("ignoring heartbeat with invalid tunnel IP %q from %s", clientTunIP, raddr)
+					return false
+				}
+				t.registerClientHeartbeat(clientTunIP, raddr)
+				return false
+			}
+			t.log.Printf("Received non-IPv4 data packet from %s. Dropping.", raddr)
+			return false
+		}
+
+		// Only accept tunneled data from a client that has registered itself
+		// with a heartbeat, so arbitrary hosts cannot inject packets.
+		t.activeClientsMu.RLock()
+		_, ok := t.activeClients[raddr.AddrPort()]
+		t.activeClientsMu.RUnlock()
+		if !ok {
+			t.log.Printf("dropping inbound data from unregistered client: %s", raddr)
+			return false
+		}
+	}
+
+	if pf.Filter(payload) {
+		return false
+	}
+	return true
 }
 
 func (t *tunnel) registerClientHeartbeat(clientTunIP string, raddr *net.UDPAddr) {
@@ -530,8 +583,6 @@ func (t *tunnel) registerClientHeartbeat(clientTunIP string, raddr *net.UDPAddr)
 		!currentUDPAddr.IP.Equal(raddr.IP) ||
 		currentUDPAddr.Port != raddr.Port ||
 		currentUDPAddr.Zone != raddr.Zone {
-		// Store the source address as-is; the outbound path type-asserts it
-		// back to *net.UDPAddr.
 		t.tunnelIPtoClient.Store(tunIPKey, raddr)
 		t.log.Printf("Updated tunnel IP for %s to %s", raddr, clientTunIP)
 	}
@@ -570,7 +621,6 @@ func (t *tunnel) cleanupStaleClients(ctx context.Context, staleTimeout time.Dura
 		case <-ticker.C:
 			now := time.Now()
 
-			// Collect stale clients under read lock.
 			type staleEntry struct {
 				key      netip.AddrPort
 				tunnelIP string
@@ -590,7 +640,6 @@ func (t *tunnel) cleanupStaleClients(ctx context.Context, staleTimeout time.Dura
 				continue
 			}
 
-			// Delete stale entries under write lock.
 			t.activeClientsMu.Lock()
 			for _, entry := range stale {
 				session, ok := t.activeClients[entry.key]
@@ -615,7 +664,6 @@ func (t *tunnel) cleanupStaleClients(ctx context.Context, staleTimeout time.Dura
 						}
 					}
 				} else {
-					// Session was refreshed between RLock and Lock; skip it.
 					session.mu.Unlock()
 				}
 			}
@@ -671,3 +719,7 @@ func ip4Key(ip net.IP) [4]byte {
 func ip4KeyFromString(s string) [4]byte {
 	return ip4Key(net.ParseIP(s))
 }
+
+// unusedBinary keeps the encoding/binary import meaningful if the file is later
+// trimmed; packet length parsing lives in callers.
+var _ = binary.BigEndian
