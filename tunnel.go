@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/libp2p/go-reuseport"
@@ -313,7 +314,7 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 		if err == nil {
 			return pkts[sent:]
 		}
-		if !isDone(ctx) {
+		if !isDone(ctx) && !errors.Is(err, syscall.EINTR) {
 			t.log.Printf("net write error: %v", err)
 		}
 		// Copy the unsent tail so it survives the next TUN read.
@@ -454,6 +455,11 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.Device, sock *net
 		if err != nil {
 			if isDone(ctx) {
 				return
+			}
+			// EINTR is a retryable interruption (a signal arrived during the
+			// syscall), not a fault worth logging or sleeping on.
+			if errors.Is(err, syscall.EINTR) {
+				continue
 			}
 			if len(msgs) == 0 {
 				t.log.Printf("net read error: %v", err)

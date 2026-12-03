@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/ipv4"
 	"golang.org/x/sys/unix"
 )
 
@@ -276,4 +277,90 @@ func listenUDPTestSocket(t *testing.T) *net.UDPConn {
 	conn.SetReadBuffer(4 << 20)
 	conn.SetWriteBuffer(4 << 20)
 	return conn
+}
+
+// TestUDPBatchReceiverSyscallError covers the shutdown crash: when recvmmsg
+// fails for a reason other than EAGAIN, x/net returns the raw syscall result
+// (-1) alongside the error. Slicing the message slice by that panicked with
+// "slice bounds out of range [:-1]".
+//
+// The failure is provoked with a connected UDP socket whose peer has closed, so
+// the next receive reports ECONNREFUSED from the ICMP port-unreachable.
+func TestUDPBatchReceiverSyscallError(t *testing.T) {
+	peerAddr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.ListenUDP("udp4", peerAddr)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			t.Skipf("local UDP sockets are not permitted in this environment: %v", err)
+		}
+		t.Fatal(err)
+	}
+	target := listener.LocalAddr().(*net.UDPAddr)
+	listener.Close() // nothing listening, so the send provokes an ICMP unreachable
+
+	conn, err := net.DialUDP("udp4", nil, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+
+	receiver := newUDPBatchReceiver(conn, false, virtioNetHdrLen)
+	var msgs []ipv4.Message
+	// The ICMP error is delivered asynchronously, so retry briefly.
+	for attempt := 0; attempt < 50; attempt++ {
+		msgs, err = receiver.readBatch()
+		if err != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err == nil {
+		t.Skip("no syscall error surfaced; cannot exercise the failure path here")
+	}
+
+	// The important property: a negative syscall result must never become a
+	// negative slice bound. Before the fix this call panicked.
+	if len(msgs) != 0 {
+		t.Fatalf("readBatch returned %d messages on error, want 0", len(msgs))
+	}
+	receiver.resetArena()
+}
+
+// TestUDPBatchSenderSyscallError is the send-side counterpart: a failed
+// sendmmsg must not rewind the send loop or slice packets at a negative index.
+func TestUDPBatchSenderSyscallError(t *testing.T) {
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			t.Skipf("local UDP sockets are not permitted in this environment: %v", err)
+		}
+		t.Fatal(err)
+	}
+	dst := peer.LocalAddr().(*net.UDPAddr)
+	peer.Close() // writes now fail with ECONNREFUSED after the first ICMP
+
+	sender := newUDPBatchSender(peer, false)
+	packets := make([]udpPacket, 8)
+	for i := range packets {
+		packets[i] = udpPacket{data: []byte{byte(i)}, addr: dst}
+	}
+
+	// A negative sent count must never escape, whichever way WriteBatch fails.
+	sent, err := sender.WriteBatch(packets)
+	if sent < 0 {
+		t.Fatalf("WriteBatch returned negative count %d", sent)
+	}
+	if sent > len(packets) {
+		t.Fatalf("WriteBatch returned %d, more than the %d packets given", sent, len(packets))
+	}
+	if err == nil {
+		t.Skip("write unexpectedly succeeded; cannot exercise the failure path here")
+	}
 }

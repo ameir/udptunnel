@@ -80,6 +80,13 @@ func (s *udpBatchSender) WriteBatch(packets []udpPacket) (int, error) {
 		}
 
 		n, err := s.conn.WriteBatch(msgs[sentMsgs:end], 0)
+		// x/net returns the raw syscall result alongside the error, which on
+		// failure is -1. Normalise it before it reaches any arithmetic or
+		// slicing: sentMsgs += -1 would rewind this loop and writeUnbatched
+		// would then slice packets at a negative index.
+		if n < 0 {
+			n = 0
+		}
 		for i := 0; i < n && sentMsgs+i < len(counts); i++ {
 			sentPkts += counts[sentMsgs+i]
 		}
@@ -120,6 +127,9 @@ func (s *udpBatchSender) writeUnbatched(packets []udpPacket, start int) (int, er
 		}
 
 		n, err := s.conn.WriteBatch(s.msgs, 0)
+		if n < 0 {
+			n = 0
+		}
 		sent += n
 		if err != nil {
 			return sent, err
@@ -249,6 +259,14 @@ func newUDPBatchReceiver(conn *net.UDPConn, gro bool, headroom int) *udpBatchRec
 // batch, so it adds no latency.
 func (r *udpBatchReceiver) readBatch() ([]ipv4.Message, error) {
 	n, err := r.conn.ReadBatch(r.msgs, 0)
+	// x/net returns the raw syscall result alongside the error, which on
+	// failure is -1 rather than 0. Slicing by that panics with
+	// "slice bounds out of range [:-1]". Clamp before slicing: the panic was
+	// reachable whenever recvmmsg failed for a reason other than EAGAIN,
+	// including the EINTR that Ctrl-C causes while it blocks in the syscall.
+	if n < 0 {
+		n = 0
+	}
 	return r.msgs[:n], err
 }
 
