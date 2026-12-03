@@ -1,11 +1,12 @@
 module github.com/dsnet/udptunnel
 
-go 1.23
+go 1.26.0
 
 require (
 	github.com/dsnet/golib/jsonfmt v1.0.0
-	github.com/dsnet/golib/unitconv v1.0.2
 	github.com/libp2p/go-reuseport v0.4.0
-	github.com/songgao/water v0.0.0-20200317203138-2b4b6d7c09d8
-	golang.org/x/sys v0.30.0 // indirect
+	github.com/sina-ghaderi/tunnel v0.0.0-20250131204605-f6b3dda47dae
+	golang.org/x/net v0.56.0
 )
+
+require golang.org/x/sys v0.46.0 // indirect
