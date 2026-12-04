@@ -112,9 +112,9 @@ type tunnel struct {
 	log logger
 
 	// serverUDPAddr is the server endpoint in client mode. It is resolved once
-	// at startup, before the forwarding goroutines start, and never changes, so
-	// readers only ever need one atomic load.
-	serverUDPAddr atomic.Value // Stores *net.UDPAddr
+	// at startup, before any forwarding goroutine starts, and never changes;
+	// changing the server IP requires restarting the client.
+	serverUDPAddr *net.UDPAddr
 
 	// For server mode:
 	activeClientsMu  sync.RWMutex
@@ -352,8 +352,9 @@ func (t *tunnel) run(ctx context.Context) {
 	// On the client, start some goroutines to accommodate for the dynamically
 	// changing environment that the client may be in.
 	if !t.server {
-		// Keep this goroutine separate from forwarding so DNS changes and NAT
-		// refreshes happen even when no tunnel payload is flowing.
+		// Keep this goroutine separate from forwarding so auth retries, address
+		// assignment, and NAT refreshes happen even when no tunnel payload is
+		// flowing.
 		beatInterval := t.beatInterval
 		if beatInterval == 0 {
 			beatInterval = defaultHeartbeatInterval
@@ -364,13 +365,10 @@ func (t *tunnel) run(ctx context.Context) {
 		// are retried quickly because there is no tunnel traffic to keep alive.
 		const retryInterval = 2 * time.Second
 
-		// Resolve the server address once, synchronously, before the outbound
-		// forwarder starts. Otherwise the very first packets would be dropped
-		// because serverUDPAddr is still unset.
-		//
-		// This happens exactly once: the server address is assumed to be stable,
-		// so there is no periodic re-resolution. That also keeps it consistent
-		// with the host route pinned below, which is installed once.
+		// Resolve the server address once at startup before any forwarding
+		// goroutine starts. Changing the server IP without restarting the
+		// client is unsupported, which also keeps the endpoint consistent with
+		// the host route pinned below.
 		raddr, err := resolveServerAddr(t.netAddr)
 		if err != nil {
 			t.log.Fatalf("error resolving server address %q: %v", t.netAddr, err)
@@ -501,7 +499,6 @@ func (t *tunnel) run(ctx context.Context) {
 func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *udpBatchSender, pf *protocolFilter, mtu int) {
 	batch := tunBatchSize(iface)
 	var serverLocalIP4 [4]byte
-	var clientServerAddr *net.UDPAddr
 	if t.server {
 		localAddr := t.localAddr()
 		parsed := net.ParseIP(localAddr).To4()
@@ -509,8 +506,6 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 			t.log.Fatalf("failed to parse server's local tunnel IP: %s", localAddr)
 		}
 		copy(serverLocalIP4[:], parsed)
-	} else {
-		clientServerAddr = t.loadServerUDPAddr()
 	}
 
 	// Each buffer holds one packet. The TUN device splits GSO super-packets
@@ -617,13 +612,10 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 				}
 				raddr = raddrInterface.(*net.UDPAddr)
 			} else {
-				if clientServerAddr == nil {
-					clientServerAddr = t.loadServerUDPAddr()
-					if clientServerAddr == nil {
-						continue
-					}
+				raddr = t.serverUDPAddr
+				if raddr == nil {
+					continue
 				}
-				raddr = clientServerAddr
 			}
 			packets = append(packets, udpPacket{data: pkt, addr: raddr})
 		}
@@ -807,11 +799,11 @@ func (t *tunnel) localAddr() string {
 // the source address is the only thing that separates the server from everyone
 // else on the internet.
 //
-// This runs once per inbound datagram, so it is one atomic load and one
-// allocation-free comparison (udpAddrEqual) rather than net.IP.Equal, which
-// allocates for the 16-byte form of an IPv4 address.
+// This runs once per inbound datagram using the allocation-free udpAddrEqual
+// helper rather than net.IP.Equal, which allocates for the 16-byte form of an
+// IPv4 address.
 func (t *tunnel) fromServer(raddr *net.UDPAddr) bool {
-	return udpAddrEqual(raddr, t.loadServerUDPAddr())
+	return udpAddrEqual(raddr, t.serverUDPAddr)
 }
 
 // applyLocalAddr records the address the server assigned to this client. The
@@ -1264,22 +1256,13 @@ func resolveServerAddr(addr string) (*net.UDPAddr, error) {
 	return net.ResolveUDPAddr("udp4", addr)
 }
 
-func (t *tunnel) loadServerUDPAddr() *net.UDPAddr {
-	if t.server {
-		return nil // Server doesn't have one single "remote"
-	}
-	addr, _ := t.serverUDPAddr.Load().(*net.UDPAddr)
-	return addr
-}
-
-// setServerAddr records the server endpoint. It is called once, before the
-// forwarding goroutines start, so readers never observe a partial value and no
-// re-resolution or swapping logic is needed.
+// setServerAddr records the server endpoint once before any forwarding
+// goroutine starts.
 func (t *tunnel) setServerAddr(addr *net.UDPAddr) {
 	if t.server || addr == nil {
 		return
 	}
-	t.serverUDPAddr.Store(addr)
+	t.serverUDPAddr = addr
 	t.log.Printf("server address: %v", addr)
 }
 

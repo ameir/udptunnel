@@ -233,19 +233,19 @@ func assertBindingsMatchSessions(t *testing.T, tun *tunnel) {
 
 func TestServerAddrIsSetOnce(t *testing.T) {
 	tun := &tunnel{log: discardLogger{}}
-	if tun.loadServerUDPAddr() != nil {
+	if tun.serverUDPAddr != nil {
 		t.Fatal("server address is set before startup")
 	}
 	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 8000}
 	tun.setServerAddr(addr)
-	if got := tun.loadServerUDPAddr(); got == nil || got.String() != addr.String() {
-		t.Fatalf("loadServerUDPAddr() = %v, want %v", got, addr)
+	if got := tun.serverUDPAddr; got == nil || got.String() != addr.String() {
+		t.Fatalf("serverUDPAddr = %v, want %v", got, addr)
 	}
 
 	// A server-mode tunnel has no single remote, so setting one is a no-op.
 	srv := &tunnel{server: true, log: discardLogger{}}
 	srv.setServerAddr(addr)
-	if srv.loadServerUDPAddr() != nil {
+	if srv.serverUDPAddr != nil {
 		t.Fatal("server mode recorded a remote server address")
 	}
 }
