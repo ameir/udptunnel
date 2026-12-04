@@ -40,7 +40,7 @@ Create a server configuration file:
 	"TunnelAddress": "10.0.0.1",
 	"TunnelNetwork": "10.0.0.0/24",
 	"NetworkAddress": ":8000",
-	"AllowedClients": ["alice-secret", "bob-secret"]
+	"AllowedClients": ["alice:hunter2", "bob:correct-horse"]
 }
 ```
 
@@ -48,12 +48,18 @@ The `NetworkAddress` with an empty host indicates that the daemon is operating
 in server mode. The server binds the specified UDP port, authenticates clients
 against `AllowedClients`, and assigns each one an address from `TunnelNetwork`.
 
+Every secret is in `user:pass` form. The part before the colon is the client
+name, which the server reports when the client connects and in its periodic
+connected-clients list; the part after it is the password. Exactly one colon is
+allowed, and both halves must be non-empty printable ASCII without spaces or
+`|`. Only the name is ever logged, never the password.
+
 Create a client configuration file:
 
 ```javascript
 {
 	"NetworkAddress": "server.example.com:8000",
-	"Secret": "alice-secret",
+	"Secret": "alice:hunter2",
 	"HeartbeatInterval": 30
 }
 ```
@@ -191,10 +197,11 @@ The configuration file is JSON. Supported fields are:
   prefix must be between `/8` and `/30` so there is room for the network
   address, the broadcast address, the server, and at least one client. Required
   in server mode, ignored in client mode.
-* `AllowedClients`: The secrets a client may present. Required in server mode,
-  ignored in client mode.
-* `Secret`: What this client presents to authenticate. Required in client mode,
-  ignored in server mode.
+* `AllowedClients`: The secrets a client may present, each in `user:pass` form.
+  Required in server mode, ignored in client mode. The name before the colon is
+  what the server logs when that client connects.
+* `Secret`: What this client presents to authenticate, in `user:pass` form.
+  Required in client mode, ignored in server mode.
 * `NoServerRoute`: Optional client boolean. The client pins the server's public
   address to its current default route so that replacing the default route with
   the tunnel does not loop the outer UDP packets back into it. Set this to
@@ -218,9 +225,9 @@ The configuration file is JSON. Supported fields are:
 
 Secrets are sent in cleartext over the same unencrypted UDP channel as
 tunnel traffic, so they identify clients to the server but do not protect
-against an observer or an on-path attacker. They are intended to replace manual
-per-client addressing, not to secure the tunnel; keep using a secure protocol
-such as SSH on top.
+against an observer or an on-path attacker. The `user:pass` form makes the log
+readable and keeps the name separate from the password, but it is not an
+authentication protocol: keep using a secure protocol such as SSH on top.
 
 Only IPv4 tunnel traffic is forwarded. TCP, UDP, and ICMP packets are allowed;
 other protocols and IPv6 packets are dropped, and so is any datagram too short

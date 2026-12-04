@@ -72,30 +72,30 @@ func TestAcceptInboundClientRejectsOtherSources(t *testing.T) {
 }
 
 func TestEvictSessionRespectsOwnership(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice", "bob")
+	tun := newTestServerTunnel(t, aliceSecret, bobSecret)
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
 
 	// Bob takes over a public address that alice was using.
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
-	tun.registerAuthenticatedClient("bob", "10.0.0.3", addr)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", addr)
+	tun.registerAuthenticatedClient(bobSecret, "10.0.0.3", addr)
 
 	// A stale binding for alice must not evict the session bob now owns.
-	tun.evictSession(addr.AddrPort(), "alice")
+	tun.evictSession(addr.AddrPort(), aliceSecret)
 	if _, ok := tun.activeClients[addr.AddrPort()]; !ok {
 		t.Fatal("evictSession removed a session owned by a different secret")
 	}
 
 	// The owner can still evict it.
-	tun.evictSession(addr.AddrPort(), "bob")
+	tun.evictSession(addr.AddrPort(), bobSecret)
 	if _, ok := tun.activeClients[addr.AddrPort()]; ok {
 		t.Fatal("evictSession did not remove the owning session")
 	}
 }
 
 func TestCleanupStaleClientsReleasesBindingAndRoute(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", addr)
 
 	// Age the session past the timeout.
 	tun.activeClients[addr.AddrPort()].mu.Lock()
@@ -133,7 +133,7 @@ func TestCleanupStaleClientsReleasesBindingAndRoute(t *testing.T) {
 	// The binding must be gone, so the client's next auth is a fresh connection
 	// rather than a move from a session that no longer exists.
 	tun.auth.mu.Lock()
-	_, bound := tun.auth.secretToAddr["alice"]
+	_, bound := tun.auth.secretToAddr[aliceSecret]
 	tun.auth.mu.Unlock()
 	if bound {
 		t.Fatal("auth binding survived stale cleanup")
@@ -146,7 +146,7 @@ func TestCleanupStaleClientsReleasesBindingAndRoute(t *testing.T) {
 // binding cannot evict its own old address on a later move, and a binding with
 // no session makes the next auth look like a move from nowhere.
 func TestRegistrationAndCleanupKeepBindingConsistent(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice", "bob")
+	tun := newTestServerTunnel(t, aliceSecret, bobSecret)
 	addrs := []*net.UDPAddr{
 		{IP: net.IPv4(192, 0, 2, 10), Port: 10000},
 		{IP: net.IPv4(192, 0, 2, 20), Port: 20000},
@@ -161,8 +161,8 @@ func TestRegistrationAndCleanupKeepBindingConsistent(t *testing.T) {
 	}()
 
 	for i := 0; i < 500; i++ {
-		tun.registerAuthenticatedClient("alice", "10.0.0.2", addrs[i%2])
-		tun.registerAuthenticatedClient("bob", "10.0.0.3", addrs[(i+1)%2])
+		tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", addrs[i%2])
+		tun.registerAuthenticatedClient(bobSecret, "10.0.0.3", addrs[(i+1)%2])
 	}
 	cancel()
 	wg.Wait()
@@ -170,7 +170,7 @@ func TestRegistrationAndCleanupKeepBindingConsistent(t *testing.T) {
 }
 
 func TestTakeoverOfStaleAddressAgainstCleanupKeepsBindingAndSession(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice", "bob")
+	tun := newTestServerTunnel(t, aliceSecret, bobSecret)
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -182,9 +182,9 @@ func TestTakeoverOfStaleAddressAgainstCleanupKeepsBindingAndSession(t *testing.T
 	}()
 
 	for i := 0; i < 500; i++ {
-		secret, tunIP := "alice", "10.0.0.2"
+		secret, tunIP := aliceSecret, "10.0.0.2"
 		if i%2 == 1 {
-			secret, tunIP = "bob", "10.0.0.3"
+			secret, tunIP = bobSecret, "10.0.0.3"
 		}
 		// Force the existing session (if any) to appear stale so cleanup runs
 		// against concurrent takeovers of the same public address.
@@ -310,13 +310,13 @@ func TestLogThrottleSuppressesRepeats(t *testing.T) {
 func TestLogAuthEventThrottlesAuthenticatedChurn(t *testing.T) {
 	// A valid secret is enough to authenticate from any address, so the success
 	// path must not emit a line per request.
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 	log := &countingLogger{}
 	tun.log = log
 
 	for i := 0; i < 20; i++ {
 		addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, byte(i+1)), Port: 10000}
-		tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+		tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", addr)
 	}
 	if n := log.count(); n > 2 {
 		t.Fatalf("logged %d lines for 20 authentications, want at most 2", n)
@@ -376,25 +376,25 @@ func TestSubnetBounds(t *testing.T) {
 }
 
 func TestChallengeTokenValidation(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 	addrA := netip.MustParseAddrPort("192.0.2.10:10000")
 	addrB := netip.MustParseAddrPort("192.0.2.20:20000")
 	now := time.Unix(1700000000, 0)
 
-	tok := tun.auth.challengeToken("alice", addrA, now)
-	if !tun.auth.verifyChallenge("alice", addrA, tok, now.Add(time.Second)) {
+	tok := tun.auth.challengeToken(aliceSecret, addrA, now)
+	if !tun.auth.verifyChallenge(aliceSecret, addrA, tok, now.Add(time.Second)) {
 		t.Fatal("valid challenge token was rejected")
 	}
-	if tun.auth.verifyChallenge("bob", addrA, tok, now) {
+	if tun.auth.verifyChallenge(bobSecret, addrA, tok, now) {
 		t.Fatal("challenge token accepted for wrong secret")
 	}
-	if tun.auth.verifyChallenge("alice", addrB, tok, now) {
+	if tun.auth.verifyChallenge(aliceSecret, addrB, tok, now) {
 		t.Fatal("challenge token accepted for wrong peer address")
 	}
-	if tun.auth.verifyChallenge("alice", addrA, tok, now.Add(challengeTTL+2*time.Second)) {
+	if tun.auth.verifyChallenge(aliceSecret, addrA, tok, now.Add(challengeTTL+2*time.Second)) {
 		t.Fatal("expired challenge token was accepted")
 	}
-	if tun.auth.verifyChallenge("alice", addrA, "bad-token", now) {
+	if tun.auth.verifyChallenge(aliceSecret, addrA, "bad-token", now) {
 		t.Fatal("malformed challenge token was accepted")
 	}
 }
@@ -418,7 +418,7 @@ func TestHandleAuthRequestRequiresProofOfReceipt(t *testing.T) {
 	}
 	defer peerB.Close()
 
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 	tun.ctx = context.Background()
 	tun.replyTo = srvConn
 
@@ -437,7 +437,7 @@ func TestHandleAuthRequestRequiresProofOfReceipt(t *testing.T) {
 	addrB := peerB.LocalAddr().(*net.UDPAddr)
 
 	// 1. Initial auth from addrA gets a challenge without creating a session.
-	tun.handleAuthRequest([]byte("auth|alice|n1"), addrA)
+	tun.handleAuthRequest([]byte("auth|alice:pass|n1"), addrA)
 	if len(tun.activeClients) != 0 {
 		t.Fatalf("session created before challenge verification")
 	}
@@ -447,14 +447,14 @@ func TestHandleAuthRequestRequiresProofOfReceipt(t *testing.T) {
 	}
 
 	// 2. Answering the challenge establishes addrA's session and assigns an IP.
-	tun.handleAuthRequest([]byte("auth|alice|n1|"+tokenA), addrA)
+	tun.handleAuthRequest([]byte("auth|alice:pass|n1|"+tokenA), addrA)
 	gotNonce, prefix, ok := parseAssignMessage(readReply(peerA))
 	if !ok || gotNonce != "n1" || prefix.String() != "10.0.0.2/24" {
 		t.Fatalf("unexpected assign reply: nonce=%q prefix=%v ok=%v", gotNonce, prefix, ok)
 	}
 
 	// 3. Steady-state heartbeat from addrA skips the challenge.
-	tun.handleAuthRequest([]byte("auth|alice|n2"), addrA)
+	tun.handleAuthRequest([]byte("auth|alice:pass|n2"), addrA)
 	gotNonce, prefix, ok = parseAssignMessage(readReply(peerA))
 	if !ok || gotNonce != "n2" || prefix.String() != "10.0.0.2/24" {
 		t.Fatalf("heartbeat required extra challenge or returned wrong assign: nonce=%q prefix=%v ok=%v", gotNonce, prefix, ok)
@@ -462,12 +462,12 @@ func TestHandleAuthRequestRequiresProofOfReceipt(t *testing.T) {
 
 	// 4. Unchallenged auth from addrB (spoofed takeover) must not evict addrA,
 	//    and replaying addrA's token from addrB must also be rejected.
-	tun.handleAuthRequest([]byte("auth|alice|n3"), addrB)
+	tun.handleAuthRequest([]byte("auth|alice:pass|n3"), addrB)
 	nonceB, tokenB, ok := parseChallengeMessage(readReply(peerB))
 	if !ok || nonceB != "n3" {
 		t.Fatalf("unexpected challenge for addrB: nonce=%q ok=%v", nonceB, ok)
 	}
-	tun.handleAuthRequest([]byte("auth|alice|n3|"+tokenA), addrB)
+	tun.handleAuthRequest([]byte("auth|alice:pass|n3|"+tokenA), addrB)
 	if _, _, ok := parseChallengeMessage(readReply(peerB)); !ok {
 		t.Fatal("replayed token from addrA was accepted for addrB")
 	}
@@ -479,7 +479,7 @@ func TestHandleAuthRequestRequiresProofOfReceipt(t *testing.T) {
 	}
 
 	// 5. Once addrB answers its own challenge, addrB takes over and addrA is evicted.
-	tun.handleAuthRequest([]byte("auth|alice|n3|"+tokenB), addrB)
+	tun.handleAuthRequest([]byte("auth|alice:pass|n3|"+tokenB), addrB)
 	gotNonce, _, ok = parseAssignMessage(readReply(peerB))
 	if !ok || gotNonce != "n3" {
 		t.Fatalf("addrB valid challenge response failed: nonce=%q ok=%v", gotNonce, ok)

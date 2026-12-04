@@ -115,7 +115,7 @@ func TestTunnelNetworkBounds(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ip := netip.MustParseAddr(tt.server).As4()
-			_, err := newServerAuth([]string{"alice"}, netip.MustParsePrefix(tt.network), ip)
+			_, err := newServerAuth([]string{aliceSecret}, netip.MustParsePrefix(tt.network), ip)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("newServerAuth(%s, %s) succeeded, want error", tt.network, tt.server)

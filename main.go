@@ -61,7 +61,6 @@ import (
 	"path"
 	"runtime/debug"
 	"runtime/pprof"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -227,8 +226,8 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		if config.Secret == "" {
 			logger.Fatal("required Secret field must be specified in client mode")
 		}
-		if strings.ContainsRune(config.Secret, '|') {
-			logger.Fatalf("Secret must not contain %q", '|')
+		if _, err := validateSecret(config.Secret); err != nil {
+			logger.Fatalf("invalid Secret: %v", err)
 		}
 		// An empty TunnelAddress means the client asks the server to assign one.
 	}

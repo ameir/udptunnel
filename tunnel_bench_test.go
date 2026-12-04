@@ -12,7 +12,7 @@ import (
 func benchTunnel(b *testing.B) (*tunnel, *net.UDPAddr) {
 	b.Helper()
 
-	auth, err := newServerAuth([]string{"alice"}, netip.MustParsePrefix("10.0.0.0/24"), netip.MustParseAddr("10.0.0.1").As4())
+	auth, err := newServerAuth([]string{aliceSecret}, netip.MustParsePrefix("10.0.0.0/24"), netip.MustParseAddr("10.0.0.1").As4())
 	if err != nil {
 		b.Fatalf("newServerAuth: %v", err)
 	}
@@ -24,7 +24,7 @@ func benchTunnel(b *testing.B) (*tunnel, *net.UDPAddr) {
 		tunnelIPtoClient: &sync.Map{},
 	}
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", addr)
 	return tun, addr
 }
 

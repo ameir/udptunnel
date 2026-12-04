@@ -5,12 +5,54 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 )
+
+// Secrets are in "user:pass" form. Named here so tests read as client names
+// while still presenting a complete, valid secret.
+const (
+	aliceSecret = "alice:pass"
+	bobSecret   = "bob:pass"
+)
+
+// captureLogger records the lines logged by a tunnel.
+type captureLogger struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *captureLogger) Fatalf(format string, args ...interface{}) {
+	c.Printf(format, args...)
+}
+
+func (c *captureLogger) Printf(format string, args ...interface{}) {
+	c.mu.Lock()
+	c.lines = append(c.lines, fmt.Sprintf(format, args...))
+	c.mu.Unlock()
+}
+
+func (c *captureLogger) all() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return strings.Join(c.lines, "\n")
+}
+
+func (c *captureLogger) last() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.lines) == 0 {
+		return ""
+	}
+	return c.lines[len(c.lines)-1]
+}
 
 func newTestServerTunnel(t *testing.T, allowed ...string) *tunnel {
 	t.Helper()
@@ -31,13 +73,13 @@ func newTestServerTunnel(t *testing.T, allowed ...string) *tunnel {
 }
 
 func TestRegisterAuthenticatedClientMovesTunnelIPToLatestPublicAddr(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 
 	oldAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
 	newAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 20000}
 
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", oldAddr)
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", newAddr)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", oldAddr)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", newAddr)
 
 	got := loadClientAddrForTunnelIP(t, tun, "10.0.0.2")
 	if got.String() != newAddr.String() {
@@ -53,15 +95,15 @@ func TestRegisterAuthenticatedClientMovesTunnelIPToLatestPublicAddr(t *testing.T
 }
 
 func TestSharedSecretNeverHoldsAddressTwice(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 	a := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
 	b := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 20000}
 	pf := newProtocolFilter()
 
 	// Two hosts share a secret. Both are assigned the same address, but
 	// only the newest session may use it.
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", a)
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", b)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", a)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", b)
 
 	pkt := ipv4UDP([4]byte{10, 0, 0, 2}, [4]byte{10, 0, 0, 1})
 	if tun.acceptInbound(pkt, a, pf) {
@@ -76,28 +118,28 @@ func TestSharedSecretNeverHoldsAddressTwice(t *testing.T) {
 }
 
 func TestSecretBindingTracksMovement(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 	a := netip.MustParseAddrPort("192.0.2.10:10000")
 	b := netip.MustParseAddrPort("192.0.2.20:20000")
 
-	if _, moved := tun.auth.bind("alice", a); moved {
+	if _, moved := tun.auth.bind(aliceSecret, a); moved {
 		t.Fatalf("first bind reported a move")
 	}
-	if prev, moved := tun.auth.bind("alice", b); !moved || prev != a {
+	if prev, moved := tun.auth.bind(aliceSecret, b); !moved || prev != a {
 		t.Fatalf("bind to a new address = (%v, %v), want (%v, true)", prev, moved, a)
 	}
-	tun.auth.release("alice", b)
-	if _, moved := tun.auth.bind("alice", b); moved {
+	tun.auth.release(aliceSecret, b)
+	if _, moved := tun.auth.bind(aliceSecret, b); moved {
 		t.Fatalf("bind reported a move after release")
 	}
 }
 
 func TestRegisterAuthenticatedClientRemovesOldTunnelIPForSamePublicAddr(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
 
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
-	tun.registerAuthenticatedClient("alice", "10.0.0.3", addr)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", addr)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.3", addr)
 
 	if _, ok := tun.tunnelIPtoClient.Load(ip4KeyFromString("10.0.0.2")); ok {
 		t.Fatalf("old tunnel IP mapping still exists")
@@ -109,13 +151,13 @@ func TestRegisterAuthenticatedClientRemovesOldTunnelIPForSamePublicAddr(t *testi
 }
 
 func TestAssignIsStablePerSecret(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice", "bob")
+	tun := newTestServerTunnel(t, aliceSecret, bobSecret)
 
-	first, status := tun.auth.assign("alice")
+	first, status := tun.auth.assign(aliceSecret)
 	if status != assignOK {
 		t.Fatalf("assign(alice) = %v, want ok", status)
 	}
-	again, status := tun.auth.assign("alice")
+	again, status := tun.auth.assign(aliceSecret)
 	if status != assignOK {
 		t.Fatalf("second assign(alice) = %v, want ok", status)
 	}
@@ -123,7 +165,7 @@ func TestAssignIsStablePerSecret(t *testing.T) {
 		t.Fatalf("alice got %v then %v; assignment must be stable", first, again)
 	}
 
-	bob, status := tun.auth.assign("bob")
+	bob, status := tun.auth.assign(bobSecret)
 	if status != assignOK {
 		t.Fatalf("assign(bob) = %v, want ok", status)
 	}
@@ -133,10 +175,128 @@ func TestAssignIsStablePerSecret(t *testing.T) {
 }
 
 func TestAssignRejectsUnknownSecret(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 
-	if _, status := tun.auth.assign("mallory"); status != assignDeniedUnknown {
-		t.Fatalf("assign(mallory) = %v, want assignDeniedUnknown", status)
+	if _, status := tun.auth.assign("mallory:pass"); status != assignDeniedUnknown {
+		t.Fatalf("assign(mallory:pass) = %v, want assignDeniedUnknown", status)
+	}
+}
+
+func TestValidateSecret(t *testing.T) {
+	for _, tt := range []struct {
+		secret string
+		name   string
+		ok     bool
+	}{
+		{"alice:hunter2", "alice", true},
+		{"a:b", "a", true},
+		// A colon inside the password is ambiguous with the separator.
+		{"alice:pa:ss", "", false},
+		// Both halves are required.
+		{"alice", "", false},
+		{"alice:", "", false},
+		{":hunter2", "", false},
+		{":", "", false},
+		{"", "", false},
+		// '|' delimits fields in the control protocol.
+		{"alice:pa|ss", "", false},
+		{"ali|ce:hunter2", "", false},
+		// No spaces or control characters, so the name logs unambiguously.
+		{"alice smith:hunter2", "", false},
+		{"alice:hunter 2", "", false},
+		{"alice:hunter\t2", "", false},
+	} {
+		name, err := validateSecret(tt.secret)
+		if tt.ok {
+			if err != nil {
+				t.Errorf("validateSecret(%q) = %v, want ok", tt.secret, err)
+				continue
+			}
+			if name != tt.name {
+				t.Errorf("validateSecret(%q) name = %q, want %q", tt.secret, name, tt.name)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("validateSecret(%q) succeeded, want error", tt.secret)
+		}
+	}
+}
+
+func TestNewServerAuthRequiresUserPassSecrets(t *testing.T) {
+	network := netip.MustParsePrefix("10.0.0.0/24")
+	serverIP := netip.MustParseAddr("10.0.0.1").As4()
+
+	if _, err := newServerAuth([]string{"alice"}, network, serverIP); err == nil {
+		t.Fatalf("newServerAuth accepted a secret without \"user:pass\" form")
+	}
+	if _, err := newServerAuth([]string{"alice:pw"}, network, serverIP); err != nil {
+		t.Fatalf("newServerAuth rejected a valid secret: %v", err)
+	}
+}
+
+func TestClientNameForAllowedSecret(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice:hunter2")
+
+	if got := tun.auth.clientName("alice:hunter2"); got != "alice" {
+		t.Fatalf("clientName = %q, want %q", got, "alice")
+	}
+	if got := tun.auth.clientName("mallory:pw"); got != "" {
+		t.Fatalf("clientName for an unknown secret = %q, want empty", got)
+	}
+}
+
+func TestConnectionLogNamesClientAndOmitsSecret(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice:hunter2")
+	logger := &captureLogger{}
+	tun.log = logger
+
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
+	tun.registerAuthenticatedClient("alice:hunter2", "10.0.0.2", addr)
+
+	line := logger.last()
+	if !strings.Contains(line, `client "alice" connected`) {
+		t.Fatalf("connection log = %q, want it to name the client", line)
+	}
+	if !strings.Contains(line, "tunnel=10.0.0.2") {
+		t.Fatalf("connection log = %q, want the assigned tunnel IP", line)
+	}
+	if strings.Contains(line, "hunter2") {
+		t.Fatalf("connection log = %q, leaks the password", line)
+	}
+}
+
+func TestConnectedClientsListNamesEachClient(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice:hunter2", "bob:swordfish")
+	logger := &captureLogger{}
+	tun.log = logger
+
+	tun.registerAuthenticatedClient("alice:hunter2", "10.0.0.2", &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000})
+	tun.registerAuthenticatedClient("bob:swordfish", "10.0.0.3", &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 20000})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go tun.logConnectedClients(ctx, time.Millisecond)
+
+	// Wait for the first tick rather than assuming a fixed delay.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logger.all(), `client="alice"`) && strings.Contains(logger.all(), `client="bob"`) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	out := logger.all()
+	for _, want := range []string{`client="alice"`, `client="bob"`, "tunnel=10.0.0.2", "tunnel=10.0.0.3"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("connected-clients list missing %q:\n%s", want, out)
+		}
+	}
+	for _, secret := range []string{"hunter2", "swordfish"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("connected-clients list leaks %q:\n%s", secret, out)
+		}
 	}
 }
 
@@ -145,27 +305,27 @@ func TestAssignNeverHandsOutNetworkBroadcastOrServerAddress(t *testing.T) {
 	// address there is room for one client, and the network (.0) and broadcast
 	// (.3) addresses must never be allocated.
 	network := netip.MustParsePrefix("10.9.9.0/30")
-	auth, err := newServerAuth([]string{"alice", "bob"}, network, netip.MustParseAddr("10.9.9.1").As4())
+	auth, err := newServerAuth([]string{aliceSecret, bobSecret}, network, netip.MustParseAddr("10.9.9.1").As4())
 	if err != nil {
 		t.Fatalf("newServerAuth: %v", err)
 	}
 
-	ip, status := auth.assign("alice")
+	ip, status := auth.assign(aliceSecret)
 	if status != assignOK {
 		t.Fatalf("assign(alice) = %v, want ok", status)
 	}
 	if want := netip.MustParseAddr("10.9.9.2").As4(); ip != want {
 		t.Fatalf("assign(alice) = %v, want %v", netip.AddrFrom4(ip), netip.AddrFrom4(want))
 	}
-	if _, status := auth.assign("bob"); status != assignDeniedExhausted {
+	if _, status := auth.assign(bobSecret); status != assignDeniedExhausted {
 		t.Fatalf("assign(bob) = %v, want assignDeniedExhausted", status)
 	}
 }
 
 func TestAcceptInboundDropsForgedSourceAddress(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", addr)
 
 	pf := newProtocolFilter()
 
@@ -181,7 +341,7 @@ func TestAcceptInboundDropsForgedSourceAddress(t *testing.T) {
 }
 
 func TestAcceptInboundDropsUnregisteredSource(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 	stranger := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 5555}
 
 	if tun.acceptInbound(ipv4UDP([4]byte{10, 0, 0, 2}, [4]byte{10, 0, 0, 1}), stranger, newProtocolFilter()) {
@@ -193,9 +353,9 @@ func TestAcceptInboundDropsUnregisteredSource(t *testing.T) {
 }
 
 func TestAcceptInboundDropsTruncatedPacketWithoutPanicking(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice")
+	tun := newTestServerTunnel(t, aliceSecret)
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", addr)
 
 	// A 4-byte datagram whose first nibble is 4 passes the version check but is
 	// too short to carry a source address. It must be dropped, not read past.
@@ -209,13 +369,13 @@ func TestAcceptInboundDropsTruncatedPacketWithoutPanicking(t *testing.T) {
 }
 
 func TestConcurrentForwardAndRegistration(t *testing.T) {
-	tun := newTestServerTunnel(t, "alice", "bob")
+	tun := newTestServerTunnel(t, aliceSecret, bobSecret)
 	pf := newProtocolFilter()
 
 	a := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
 	b := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 20000}
-	tun.registerAuthenticatedClient("alice", "10.0.0.2", a)
-	tun.registerAuthenticatedClient("bob", "10.0.0.3", b)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", a)
+	tun.registerAuthenticatedClient(bobSecret, "10.0.0.3", b)
 
 	const iterations = 2000
 	var wg sync.WaitGroup
@@ -238,8 +398,8 @@ func TestConcurrentForwardAndRegistration(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < iterations; i++ {
-			tun.registerAuthenticatedClient("alice", "10.0.0.2", a)
-			tun.registerAuthenticatedClient("bob", "10.0.0.3", b)
+			tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", a)
+			tun.registerAuthenticatedClient(bobSecret, "10.0.0.3", b)
 		}
 	}()
 
@@ -341,12 +501,12 @@ func TestParseAuthMessage(t *testing.T) {
 		token  string
 		ok     bool
 	}{
-		{"auth|alice|n1", "alice", "n1", "", true},
+		{"auth|alice:pass|n1", aliceSecret, "n1", "", true},
 		{"auth|a b c|n1|tok", "a b c", "n1", "tok", true},
-		{"auth|alice", "", "", "", false},
-		{"auth|alice|", "", "", "", false},
-		{"auth|alice|n1|", "", "", "", false},
-		{"auth|alice|n1|tok|extra", "", "", "", false},
+		{"auth|alice:pass", "", "", "", false},
+		{"auth|alice:pass|", "", "", "", false},
+		{"auth|alice:pass|n1|", "", "", "", false},
+		{"auth|alice:pass|n1|tok|extra", "", "", "", false},
 		{"auth|", "", "", "", false},
 		{"auth", "", "", "", false},
 		{"", "", "", "", false},

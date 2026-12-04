@@ -85,12 +85,51 @@ const (
 	maxPoolBits = 30
 )
 
+// validateSecret checks that a secret is in "user:pass" form and returns the
+// client name (the part before the colon). The name is what the server reports
+// when a client connects, so the password itself never has to be logged.
+//
+// Both halves must be non-empty printable ASCII with no spaces. The password
+// may not contain another ':', so the form is unambiguous, and neither half may
+// contain '|', which separates fields in the control protocol.
+func validateSecret(secret string) (name string, err error) {
+	sep := strings.IndexByte(secret, ':')
+	if sep < 0 {
+		return "", fmt.Errorf("must be in \"user:pass\" form")
+	}
+	name, pass := secret[:sep], secret[sep+1:]
+	if name == "" {
+		return "", fmt.Errorf("must have a non-empty user name before \":\"")
+	}
+	if pass == "" {
+		return "", fmt.Errorf("must have a non-empty password after \":\"")
+	}
+	if strings.IndexByte(pass, ':') >= 0 {
+		return "", fmt.Errorf("must contain exactly one \":\" separator")
+	}
+	for _, field := range []struct {
+		label string
+		value string
+	}{
+		{"user name", name},
+		{"password", pass},
+	} {
+		for i := 0; i < len(field.value); i++ {
+			if c := field.value[i]; c < 0x21 || c > 0x7e || c == '|' {
+				return "", fmt.Errorf("%s must be printable ASCII without spaces or %q", field.label, '|')
+			}
+		}
+	}
+	return name, nil
+}
+
 // serverAuth holds the server's allow-list and the addresses it has handed out.
 // Assignments are kept for the lifetime of the process, so a client that
 // reconnects with the same secret keeps its address.
 type serverAuth struct {
-	mu         sync.Mutex
-	allowed    map[string]struct{}
+	mu sync.Mutex
+	// allowed maps each permitted secret to the client name it carries.
+	allowed    map[string]string
 	secretToIP map[string][4]byte
 	ipToSecret map[[4]byte]string
 	// secretToAddr records which public UDP address currently holds each
@@ -124,7 +163,7 @@ func newServerAuth(allowed []string, network netip.Prefix, serverIP [4]byte) (*s
 		return nil, fmt.Errorf("server address %s is the network or broadcast address of %s", netip.AddrFrom4(serverIP), network)
 	}
 	a := &serverAuth{
-		allowed:      make(map[string]struct{}, len(allowed)),
+		allowed:      make(map[string]string, len(allowed)),
 		secretToIP:   make(map[string][4]byte),
 		ipToSecret:   make(map[[4]byte]string),
 		secretToAddr: make(map[string]netip.AddrPort),
@@ -135,16 +174,14 @@ func newServerAuth(allowed []string, network netip.Prefix, serverIP [4]byte) (*s
 		return nil, fmt.Errorf("generating challenge key: %v", err)
 	}
 	for _, secret := range allowed {
-		if secret == "" {
-			return nil, fmt.Errorf("allowed client secret must not be empty")
-		}
-		if strings.ContainsRune(secret, '|') {
-			return nil, fmt.Errorf("allowed client secret %q must not contain %q", secret, '|')
+		name, err := validateSecret(secret)
+		if err != nil {
+			return nil, fmt.Errorf("allowed client secret %q: %v", secret, err)
 		}
 		if _, dup := a.allowed[secret]; dup {
-			return nil, fmt.Errorf("allowed client secret %q is listed more than once", secret)
+			return nil, fmt.Errorf("allowed client secret for %q is listed more than once", name)
 		}
-		a.allowed[secret] = struct{}{}
+		a.allowed[secret] = name
 	}
 	if len(a.allowed) == 0 {
 		return nil, fmt.Errorf("at least one allowed client secret is required")
@@ -182,6 +219,15 @@ func (a *serverAuth) assign(secret string) ([4]byte, assignStatus) {
 // what the client needs for "ip addr add".
 func (a *serverAuth) prefix(ip [4]byte) netip.Prefix {
 	return netip.PrefixFrom(netip.AddrFrom4(ip), a.network.Bits())
+}
+
+// clientName returns the name part of the "user:pass" secret. It is empty when
+// the secret is not in the allow-list, which callers use to avoid logging a
+// name for a credential that was never accepted.
+func (a *serverAuth) clientName(secret string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.allowed[secret]
 }
 
 // bind records that secret is currently reachable at addr and reports the address

@@ -1066,13 +1066,15 @@ func (t *tunnel) registerAuthenticatedClient(secret, clientTunIP string, raddr *
 	session.mu.Unlock()
 	t.activeClientsMu.Unlock()
 
+	name := t.auth.clientName(secret)
+
 	switch {
 	case !loaded && moved:
-		t.logAuthEvent("client authenticated: public=%s (moved from %s) tunnel=%s secret=%q", raddr, previous, clientTunIP, secret)
+		t.logAuthEvent("client %q connected: public=%s (moved from %s) tunnel=%s", name, raddr, previous, clientTunIP)
 	case !loaded:
-		t.logAuthEvent("client authenticated: public=%s tunnel=%s secret=%q", raddr, clientTunIP, secret)
+		t.logAuthEvent("client %q connected: public=%s tunnel=%s", name, raddr, clientTunIP)
 	case moved:
-		t.logAuthEvent("secret %q moved from %s to %s", secret, previous, clientKey)
+		t.logAuthEvent("client %q moved from %s to %s", name, previous, clientKey)
 	}
 
 	if previousSecret != "" && previousSecret != secret {
@@ -1361,6 +1363,7 @@ func (t *tunnel) logConnectedClients(ctx context.Context, interval time.Duration
 			// once there are many clients.
 			type clientLine struct {
 				public string
+				secret string
 				tunnel string
 			}
 			var lines []clientLine
@@ -1368,17 +1371,22 @@ func (t *tunnel) logConnectedClients(ctx context.Context, interval time.Duration
 			for key, session := range t.activeClients {
 				session.mu.Lock()
 				tunIP := session.tunnelIP
+				secret := session.secret
 				session.mu.Unlock()
-				lines = append(lines, clientLine{public: key.String(), tunnel: tunIP})
+				lines = append(lines, clientLine{public: key.String(), secret: secret, tunnel: tunIP})
 			}
 			t.activeClientsMu.RUnlock()
 
+			// Resolve names after releasing activeClientsMu: clientName takes
+			// the auth lock, and holding the session map across it would nest
+			// two unrelated locks for no reason.
 			t.log.Printf("--- Connected clients ---")
 			for _, line := range lines {
+				name := t.auth.clientName(line.secret)
 				if line.tunnel != "" {
-					t.log.Printf("  public=%s  tunnel=%s", line.public, line.tunnel)
+					t.log.Printf("  client=%q  public=%s  tunnel=%s", name, line.public, line.tunnel)
 				} else {
-					t.log.Printf("  public=%s  tunnel=(not yet assigned)", line.public)
+					t.log.Printf("  client=%q  public=%s  tunnel=(not yet assigned)", name, line.public)
 				}
 			}
 		}

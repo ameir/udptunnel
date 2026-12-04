@@ -79,7 +79,9 @@ already holds the active session for `secret` (`sessionMatches`,
 require matching the active per-attempt random 128-bit `authNonce`
 (`tunnel.go:1146-1200`), blocking forged off-path `deny|`/`assign|` messages
 (`tunnel_session_test.go:378-538`). Client configs also reject `|` in `Secret`
-(`main.go:229-231`).
+(`main.go:226-232`), and every secret must be in `user:pass` form
+(`validateSecret`, `auth.go:88-124`), which also gives the logs a client name
+that does not include the password.
 
 ### 7. [FIXED] The client ignores a changed assignment
 
