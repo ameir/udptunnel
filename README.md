@@ -59,7 +59,11 @@ Create a client configuration file:
 ```
 
 The host `server.example.com` is assumed to resolve to some address where the
-client can reach the server. The client authenticates by presenting its `Secret`, and the server replies
+client can reach the server. It may be given as a hostname or as an IPv4
+literal; a literal needs no name lookup. The address is resolved once at startup
+and is not re-resolved, so it must be stable for as long as the client runs.
+
+The client authenticates by presenting its `Secret`, and the server replies
 with an address from the pool, which the client applies to its tunnel device. A
 client does not choose its own address; `TunnelAddress` is used only in server
 mode and is ignored in a client configuration.
@@ -114,6 +118,47 @@ The above example shows the client trying to communicate with the server,
 which is addressable at `10.0.0.1`. The example commands can be done from the
 server by dialing the client at `10.0.0.2`, instead.
 
+### Routing ###
+
+The daemon only assigns the tunnel address, which installs a route for the
+tunnel subnet. It does not touch the default route, so by default only
+`TunnelNetwork` is reachable through the tunnel. Routing everything through it
+is left to the operator.
+
+To send all traffic through the tunnel, replace the default route with the TUN
+device. The device name is chosen by the kernel unless `TunnelDevice` is set, so
+look it up first:
+
+```
+root@client.example.com $ ip route show default
+default via 192.168.1.1 dev eth0 proto dhcp metric 100
+root@client.example.com $ ip route replace default dev tun0
+```
+
+A point-to-point TUN device needs no gateway: the next hop is the device
+itself.
+
+**The client's outer UDP packets must not follow that default route into the
+tunnel, or the tunnel loops.** To prevent that, the client pins the server's
+public address to the default route in effect at startup, before it can be
+replaced:
+
+```
+root@client.example.com $ ip route show 203.0.113.5/32
+203.0.113.5 via 192.168.1.1 dev eth0
+```
+
+This is automatic, using the address `server.example.com` resolves to and the
+gateway and interface of the default route. It is skipped if the default route
+already points at the tunnel device. Set `NoServerRoute` in the client
+configuration to disable it and manage the host route yourself.
+
+To undo the change and return to the original default route:
+
+```
+root@client.example.com $ ip route replace default via 192.168.1.1 dev eth0
+```
+
 ## Configuration ##
 
 The configuration file is JSON. Supported fields are:
@@ -130,6 +175,10 @@ The configuration file is JSON. Supported fields are:
   ignored in client mode.
 * `Secret`: What this client presents to authenticate. Required in client mode,
   ignored in server mode.
+* `NoServerRoute`: Optional client boolean. The client pins the server's public
+  address to its current default route so that replacing the default route with
+  the tunnel does not loop the outer UDP packets back into it. Set this to
+  `true` to skip that and manage the host route yourself.
 * `NetworkAddress`: Required UDP address. Use `":PORT"` for server mode and
   `"HOST:PORT"` for client mode.
 * `HeartbeatInterval`: Optional client heartbeat interval in seconds. The

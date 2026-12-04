@@ -112,6 +112,14 @@ type TunnelConfig struct {
 	// This field is required in client mode and ignored in server mode.
 	Secret string `json:",omitempty"`
 
+	// NoServerRoute disables the client's startup route to the server. By
+	// default the client pins the server's public address to the current
+	// default route, so that later routing all traffic into the tunnel does not
+	// route the outer UDP packets back into the tunnel and loop it.
+	//
+	// This field only applies to the client and defaults to false.
+	NoServerRoute bool `json:",omitempty"`
+
 	// NetworkAddress is the public host and port for UDP traffic.
 	// If the host portion is empty, then the daemon is operating in
 	// server mode and will bind on the specified port (e.g., ":8000").
@@ -276,6 +284,7 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		beatInterval:      time.Second * time.Duration(*config.HeartbeatInterval),
 		disableGsoGro:     config.DisableGsoGro,
 		secret:            config.Secret,
+		noServerRoute:     config.NoServerRoute,
 		log:               logger,
 	}
 	if serverMode {

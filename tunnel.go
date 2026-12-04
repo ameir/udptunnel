@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -64,6 +65,9 @@ type tunnel struct {
 
 	// secret is what this client presents in client mode.
 	secret string
+
+	// noServerRoute disables the client's startup route to the server.
+	noServerRoute bool
 
 	// auth is the server's allow-list and address allocation table. It is nil
 	// in client mode.
@@ -284,6 +288,14 @@ func (t *tunnel) run(ctx context.Context) {
 			t.log.Fatalf("error resolving server address %q: %v", t.netAddr, err)
 		}
 		t.updateServerUDPAddr(raddr)
+		// Pin the server to the current default route, so that replacing the
+		// default route with this tunnel later does not send the outer UDP
+		// packets into the tunnel and loop it.
+		if !t.noServerRoute {
+			if err := t.pinServerRoute(raddr.IP); err != nil {
+				t.log.Printf("warning: could not pin server route: %v", err)
+			}
+		}
 
 		// This single goroutine handles all periodic client-side tasks:
 		// 1. Authenticates and repeats the request until an address is assigned.
@@ -613,6 +625,36 @@ func (t *tunnel) applyLocalAddr(addr string) {
 	t.localAddrMu.Lock()
 	t.tunLocalAddr = addr
 	t.localAddrMu.Unlock()
+}
+
+// pinServerRoute installs a host route that keeps server traffic on the current
+// default route, so the outer UDP packets never follow a default route that has
+// been replaced with the tunnel device. That is the loop the README warns about.
+//
+// The current default route is read first: if it already points at the tunnel
+// device, pinning would route the server into the tunnel and create the loop it
+// is meant to prevent, so the route is left alone.
+func (t *tunnel) pinServerRoute(ip net.IP) error {
+	if ip == nil || ip.IsUnspecified() {
+		return nil
+	}
+	out, err := exec.Command("ip", "route", "show", "default").Output()
+	if err != nil {
+		return fmt.Errorf("reading default route: %v", err)
+	}
+	dr, err := parseDefaultRoute(out)
+	if err != nil {
+		return err
+	}
+	if t.tunDevName != "" && dr.device == t.tunDevName {
+		return fmt.Errorf("default route already points at %s; not routing the server into the tunnel", dr.device)
+	}
+	args := serverRouteArgs(ip, dr)
+	if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("ip %s: %v: %s", strings.Join(args, " "), err, bytes.TrimSpace(out))
+	}
+	t.log.Printf("pinned server route: %s/32 via %s dev %s", ip, dr.gateway, dr.device)
+	return nil
 }
 
 // writeTunPacket hands bufs to the device. Each buffer begins virtioNetHdrLen
