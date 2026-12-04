@@ -225,3 +225,155 @@ such as SSH on top.
 Only IPv4 tunnel traffic is forwarded. TCP, UDP, and ICMP packets are allowed;
 other protocols and IPv6 packets are dropped, and so is any datagram too short
 to contain a complete IPv4 header.
+
+## Throughput tuning on high-latency links ##
+
+On a high-latency link, throughput is usually limited by the bandwidth-delay
+product rather than by the tunnel's batching. For a 140 ms round-trip time:
+
+| Target throughput | Window needed |
+| ----------------- | ------------- |
+| 100 Mbps          | 1.75 MB       |
+| 500 Mbps          | 8.75 MB       |
+| 1 Gbps            | 17.5 MB       |
+
+If the quoted latency is one-way rather than round-trip, double these numbers.
+A single TCP flow cannot exceed its congestion window divided by the RTT, and
+the tunnel's UDP socket buffers must hold roughly that much in-flight data
+without dropping it.
+
+The endpoint mix matters. A commercial VPS normally has ample CPU, memory, and
+kernel offload support; a travel router such as a GL.iNet Beryl has a small CPU
+and 128-256 MB of RAM, so its forwarding rate is often the real ceiling. At
+100 Mbps the 140 ms BDP is only 1.75 MB, comfortably inside the daemon's 4 MiB
+socket buffers. Check router CPU before raising buffers anywhere.
+
+Measure before tuning:
+
+```
+user@client.example.com $ iperf3 -c 10.0.0.1 -P 4 -t 30
+root@client.example.com $ ss -u -a -m
+root@client.example.com $ netstat -su
+```
+
+The last two show the UDP socket's memory use and limits, and the kernel's
+receive/send buffer error counters. The daemon also logs a `dropped ...` summary
+every 30 seconds for packets it rejected.
+
+* **Use more than one flow.** `iperf3 -P 4` (or 8), parallel downloads, or
+  several SSH sessions combine their windows. If `-P 1` is slow but `-P 4` is
+  fast, the constraint is one flow's window, not the tunnel. On a small router,
+  though, extra flows do not raise a CPU-bound aggregate and can worsen latency;
+  check CPU first. The settings below widen the buffers on the tunnel hosts;
+  widening a single TCP flow's window also requires tuning the endpoints that
+  originate the traffic (see the note after the settings).
+
+* **Raise the tunnel hosts' UDP buffer limits.** The daemon requests 4 MiB in
+  each direction at startup. Linux would report roughly twice that after adding
+  its own bookkeeping, but a plain `setsockopt` is capped by
+  `net.core.rmem_max` and `net.core.wmem_max`, which many systems leave near
+  212 KB — in that case the request is silently clamped and the effective
+  buffer is far smaller. Raise both limits above 4 MiB on *both* endpoints;
+  32 MB or more is reasonable on the VPS. On a memory-constrained router,
+  8 MB is plenty and avoids overcommitting RAM. Check `ss -u -a -m` to see what
+  the daemon actually got. The daemon only logs a warning if the request fails,
+  so check startup logs.
+
+* **Keep the MTU modest and test GSO/GRO on the actual router.** `DisableGsoGro`
+  defaults to `false` and coalesces up to 64 datagrams per send, which reduces
+  syscalls on capable hosts. OpenWrt kernels may lack UDP_SEGMENT or UDP_GRO;
+  the daemon logs `UDP_GRO unavailable` and falls back to ordinary datagrams
+  when a coalesced send is rejected. Coalescing also copies packets through a
+  userspace arena, so compare `DisableGsoGro` true and false with iperf3 on the
+  router rather than assuming it helps there. Keep the default 1420-byte MTU:
+  1472 is the largest value that fits a 1500-byte path, and a larger MTU only
+  helps when every NIC and link supports jumbo frames.
+
+* **Treat loss as expensive.** There is no retransmission on the UDP datapath,
+  so each lost packet costs the inner TCP a full RTT and a window reduction.
+  If `RcvbufErrors`/`SndbufErrors` or the daemon's drop summaries grow, fix the
+  buffering or the loss before shortening the daemon's 50 ms send backoff or
+  1-second read backoffs; those paths are off the steady-state fast path.
+
+* **Watch CPU on the router.** One goroutine forwards each direction. A small
+  dual-core MIPS router can saturate one core well before the VPS or the link
+  does; check `top`/`htop` and `/proc/interrupts`. Prefer wired Ethernet for the
+  router's WAN backhaul over Wi-Fi, which adds loss and jitter. If CPU is the
+  ceiling, a faster device (such as a Beryl AX with an A53 CPU) or running the
+  tunnel off-router is the only real fix. Sharding the datapath across RSS
+  queues and sockets would be a code change, not a configuration option.
+
+* **Keep router logs and DNS light.** Leaving `LogFile` unset avoids writing the
+  periodic drop and client summaries to flash; if you set it, point it at tmpfs.
+  Use the VPS's IP literal in `NetworkAddress`: it is stable and avoids a DNS
+  lookup at startup, which happens exactly once.
+
+* **Heartbeats and NAT.** The default 30-second heartbeat (maximum 60) keeps
+  NAT state open. If the client's public UDP mapping changes, traffic is dropped
+  until the next heartbeat re-registers it; a shorter interval recovers faster
+  at a small cost in control traffic.
+
+### Copy/paste settings: VPS server and OpenWrt client ###
+
+Apply as root. On the VPS, via `/etc/sysctl.d`:
+
+```sh
+sudo install -d /etc/sysctl.d
+sudo tee /etc/sysctl.d/99-udptunnel.conf >/dev/null <<'EOF'
+# udptunnel: let the 4 MiB SO_RCVBUF/SO_SNDBUF requests actually take effect
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+
+# TCP sessions that terminate on the VPS (admin, iperf3, anything local)
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_rmem = 4096 131072 33554432
+net.ipv4.tcp_wmem = 4096 131072 33554432
+EOF
+sudo sysctl --system
+
+# Optional: BBR + fq, only if this kernel offers BBR
+if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
+  printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' |
+    sudo tee -a /etc/sysctl.d/99-udptunnel.conf >/dev/null
+  sudo sysctl --system
+fi
+
+# Verify and restart the daemon so it re-requests the buffers
+sysctl net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem
+sudo systemctl restart udptunnel   # if installed as a service
+```
+
+On a GL.iNet Beryl or other OpenWrt client, via `/etc/sysctl.conf`:
+
+```sh
+cat >> /etc/sysctl.conf <<'EOF'
+
+# udptunnel: default cap (~212 KiB) silently clamps its 4 MiB request
+net.core.rmem_max=8388608
+net.core.wmem_max=8388608
+net.core.rmem_default=262144
+net.core.wmem_default=262144
+
+# Only affects TCP that terminates ON the router, not forwarded tunnel flows
+net.ipv4.tcp_window_scaling=1
+net.ipv4.tcp_rmem=4096 131072 4194304
+net.ipv4.tcp_wmem=4096 131072 4194304
+EOF
+sysctl -p /etc/sysctl.conf
+
+sysctl net.core.rmem_max net.core.wmem_max
+# Restart udptunnel here so it re-applies the buffer requests
+```
+
+With defaults near 212 KB the effective buffer is only about 416 KB after
+kernel bookkeeping, which supports roughly 24 Mbps at 140 ms RTT. Raising
+`rmem_max`/`wmem_max` above 4 MiB on both sides is what makes the daemon's
+existing request effective. BBR is intentionally omitted from the router: it
+does not affect flows merely forwarded through the tunnel and may not exist in
+the OpenWrt kernel. The devices behind the router (laptops, phones) need the
+TCP `rmem`/`wmem` and BBR settings for a single fast flow; applying them only on
+the VPS and router does not widen an end-to-end TCP window. Check the result
+with `ss -u -a -m` while the tunnel is running and `netstat -su` for
+`RcvbufErrors`.
