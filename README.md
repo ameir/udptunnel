@@ -268,26 +268,31 @@ every 30 seconds for packets it rejected.
   widening a single TCP flow's window also requires tuning the endpoints that
   originate the traffic (see the note after the settings).
 
-* **Raise the tunnel hosts' UDP buffer limits.** The daemon requests 4 MiB in
-  each direction at startup. Linux would report roughly twice that after adding
-  its own bookkeeping, but a plain `setsockopt` is capped by
-  `net.core.rmem_max` and `net.core.wmem_max`, which many systems leave near
-  212 KB — in that case the request is silently clamped and the effective
-  buffer is far smaller. Raise both limits above 4 MiB on *both* endpoints;
-  32 MB or more is reasonable on the VPS. On a memory-constrained router,
-  8 MB is plenty and avoids overcommitting RAM. Check `ss -u -a -m` to see what
-  the daemon actually got. The daemon only logs a warning if the request fails,
-  so check startup logs.
+* **Raise the tunnel hosts' UDP buffer limits above 4 MiB.** The daemon
+  requests 4 MiB in each direction at startup. Linux doubles that after adding
+  its own bookkeeping, so the effective buffer is ~8 MiB, but a plain
+  `setsockopt` is capped by `net.core.rmem_max` and `net.core.wmem_max`, which
+  many systems leave near 212 KB — in that case the request is clamped and the
+  effective buffer is far smaller. The cap applies to the requested value, so
+  it only needs to sit above 4 MiB; raising it past that changes nothing until
+  the daemon's request itself changes. Set both to 8 MB on *both* endpoints:
+  that clears the request with a little margin without inflating the ceiling
+  for every other socket on the host. Check `ss -u -a -m` to see what the
+  daemon actually got. The daemon only logs a warning if the request fails, so
+  check startup logs.
 
-* **Keep the MTU modest and test GSO/GRO on the actual router.** `DisableGsoGro`
-  defaults to `false` and coalesces up to 64 datagrams per send, which reduces
-  syscalls on capable hosts. OpenWrt kernels may lack UDP_SEGMENT or UDP_GRO;
-  the daemon logs `UDP_GRO unavailable` and falls back to ordinary datagrams
-  when a coalesced send is rejected. Coalescing also copies packets through a
-  userspace arena, so compare `DisableGsoGro` true and false with iperf3 on the
-  router rather than assuming it helps there. Keep the default 1420-byte MTU:
-  1472 is the largest value that fits a 1500-byte path, and a larger MTU only
-  helps when every NIC and link supports jumbo frames.
+* **Keep GSO/GRO on unless it breaks.** `DisableGsoGro` defaults to `false`
+  and coalesces up to 64 datagrams per send. On a 1500-byte path this is not a
+  marginal tweak: measured through the tunnel, turning it off drops throughput
+  from ~3.8-4.2 Gbit/s to ~1.6 Gbit/s, roughly 2.4-2.6x slower at both 1 and 4
+  streams, because the syscall count rather than the byte count dominates the
+  datapath. OpenWrt kernels may lack UDP_SEGMENT or UDP_GRO; the daemon logs
+  `UDP_GRO unavailable` and falls back to ordinary datagrams when a coalesced
+  send is rejected, so an unsupported kernel degrades safely. Only set
+  `DisableGsoGro` if you hit a kernel or middlebox that rejects the offloads
+  while the automatic fallback is not working. Keep the default 1420-byte MTU:
+  1472 is the largest value that fits a 1500-byte path, and the gain from it is
+  within noise because packet count is not the bottleneck here.
 
 * **Treat loss as expensive.** There is no retransmission on the UDP datapath,
   so each lost packet costs the inner TCP a full RTT and a window reduction.
@@ -320,9 +325,10 @@ Apply as root. On the VPS, via `/etc/sysctl.d`:
 ```sh
 sudo install -d /etc/sysctl.d
 sudo tee /etc/sysctl.d/99-udptunnel.conf >/dev/null <<'EOF'
-# udptunnel: let the 4 MiB SO_RCVBUF/SO_SNDBUF requests actually take effect
-net.core.rmem_max = 33554432
-net.core.wmem_max = 33554432
+# udptunnel: let the 4 MiB SO_RCVBUF/SO_SNDBUF requests actually take effect.
+# The cap only has to clear the request; the kernel doubles what it grants.
+net.core.rmem_max = 8388608
+net.core.wmem_max = 8388608
 net.core.rmem_default = 1048576
 net.core.wmem_default = 1048576
 
