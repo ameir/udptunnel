@@ -4,10 +4,16 @@
 
 package main
 
+import "encoding/binary"
+
 const (
 	icmp = 1
 	tcp  = 6
 	udp  = 17
+
+	// ipv4HeaderLen is the minimum length of an IPv4 header, and the offset at
+	// which the source address can be read.
+	ipv4HeaderLen = 20
 )
 
 type ipPacket []byte
@@ -24,6 +30,17 @@ func (ip ipPacket) Protocol() int {
 		return 0
 	}
 	return int(ip[9])
+}
+
+// sourceUint32 returns the IPv4 source address as a network-order uint32, which
+// is the form per-session addresses are stored in for comparison. It reports
+// false for a packet too short to contain one, which callers treat as a packet
+// they cannot attribute and must therefore drop.
+func (ip ipPacket) sourceUint32() (uint32, bool) {
+	if len(ip) < ipv4HeaderLen {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(ip[12:16]), true
 }
 
 type protocolFilter struct{}

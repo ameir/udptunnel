@@ -5,58 +5,365 @@
 package main
 
 import (
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"sync"
 	"testing"
 )
 
-func TestRegisterClientHeartbeatMovesTunnelIPToLatestPublicAddr(t *testing.T) {
-	tun := newTestServerTunnel()
+func newTestServerTunnel(t *testing.T, allowed ...string) *tunnel {
+	t.Helper()
+
+	network := netip.MustParsePrefix("10.0.0.0/24")
+	serverIP := netip.MustParseAddr("10.0.0.1").As4()
+	auth, err := newServerAuth(allowed, network, serverIP)
+	if err != nil {
+		t.Fatalf("newServerAuth: %v", err)
+	}
+	return &tunnel{
+		server:           true,
+		log:              discardLogger{},
+		auth:             auth,
+		activeClients:    make(map[netip.AddrPort]*clientSession),
+		tunnelIPtoClient: &sync.Map{},
+	}
+}
+
+func TestRegisterAuthenticatedClientMovesTunnelIPToLatestPublicAddr(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice")
 
 	oldAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
 	newAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 20000}
 
-	tun.registerClientHeartbeat("10.0.0.2", oldAddr)
-	tun.registerClientHeartbeat("10.0.0.2", newAddr)
+	tun.registerAuthenticatedClient("alice", "10.0.0.2", oldAddr)
+	tun.registerAuthenticatedClient("alice", "10.0.0.2", newAddr)
 
 	got := loadClientAddrForTunnelIP(t, tun, "10.0.0.2")
 	if got.String() != newAddr.String() {
 		t.Fatalf("tunnel IP mapped to %s, want %s", got, newAddr)
 	}
 
-	if _, ok := tun.activeClients[oldAddr.AddrPort()]; !ok {
-		t.Fatalf("old client session was removed; cleanup should age it out later")
+	if _, ok := tun.activeClients[oldAddr.AddrPort()]; ok {
+		t.Fatalf("old session still active after the secret moved")
 	}
 	if _, ok := tun.activeClients[newAddr.AddrPort()]; !ok {
 		t.Fatalf("new client session missing")
 	}
 }
 
-func TestRegisterClientHeartbeatRemovesOldTunnelIPForSamePublicAddr(t *testing.T) {
-	tun := newTestServerTunnel()
+func TestSharedSecretNeverHoldsAddressTwice(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice")
+	a := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
+	b := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 20000}
+	pf := newProtocolFilter()
+
+	// Two hosts share a secret. Both are assigned the same address, but
+	// only the newest session may use it.
+	tun.registerAuthenticatedClient("alice", "10.0.0.2", a)
+	tun.registerAuthenticatedClient("alice", "10.0.0.2", b)
+
+	pkt := ipv4UDP([4]byte{10, 0, 0, 2}, [4]byte{10, 0, 0, 1})
+	if tun.acceptInbound(pkt, a, pf) {
+		t.Fatalf("evicted session's traffic was accepted")
+	}
+	if !tun.acceptInbound(pkt, b, pf) {
+		t.Fatalf("newest session's traffic was rejected")
+	}
+	if n := len(tun.activeClients); n != 1 {
+		t.Fatalf("active sessions = %d, want 1", n)
+	}
+}
+
+func TestSecretBindingTracksMovement(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice")
+	a := netip.MustParseAddrPort("192.0.2.10:10000")
+	b := netip.MustParseAddrPort("192.0.2.20:20000")
+
+	if _, moved := tun.auth.bind("alice", a); moved {
+		t.Fatalf("first bind reported a move")
+	}
+	if prev, moved := tun.auth.bind("alice", b); !moved || prev != a {
+		t.Fatalf("bind to a new address = (%v, %v), want (%v, true)", prev, moved, a)
+	}
+	tun.auth.release("alice", b)
+	if _, moved := tun.auth.bind("alice", b); moved {
+		t.Fatalf("bind reported a move after release")
+	}
+}
+
+func TestRegisterAuthenticatedClientRemovesOldTunnelIPForSamePublicAddr(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice")
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
 
-	tun.registerClientHeartbeat("10.0.0.2", addr)
-	tun.registerClientHeartbeat("10.0.0.3", addr)
+	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+	tun.registerAuthenticatedClient("alice", "10.0.0.3", addr)
 
 	if _, ok := tun.tunnelIPtoClient.Load(ip4KeyFromString("10.0.0.2")); ok {
 		t.Fatalf("old tunnel IP mapping still exists")
 	}
-
 	got := loadClientAddrForTunnelIP(t, tun, "10.0.0.3")
 	if got.String() != addr.String() {
 		t.Fatalf("new tunnel IP mapped to %s, want %s", got, addr)
 	}
 }
 
-func newTestServerTunnel() *tunnel {
-	return &tunnel{
-		server:           true,
-		log:              discardLogger{},
-		activeClients:    make(map[netip.AddrPort]*clientSession),
-		tunnelIPtoClient: &sync.Map{},
+func TestAssignIsStablePerSecret(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice", "bob")
+
+	first, status := tun.auth.assign("alice")
+	if status != assignOK {
+		t.Fatalf("assign(alice) = %v, want ok", status)
 	}
+	again, status := tun.auth.assign("alice")
+	if status != assignOK {
+		t.Fatalf("second assign(alice) = %v, want ok", status)
+	}
+	if first != again {
+		t.Fatalf("alice got %v then %v; assignment must be stable", first, again)
+	}
+
+	bob, status := tun.auth.assign("bob")
+	if status != assignOK {
+		t.Fatalf("assign(bob) = %v, want ok", status)
+	}
+	if bob == first {
+		t.Fatalf("alice and bob both got %v; addresses must be unique", bob)
+	}
+}
+
+func TestAssignRejectsUnknownSecret(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice")
+
+	if _, status := tun.auth.assign("mallory"); status != assignDeniedUnknown {
+		t.Fatalf("assign(mallory) = %v, want assignDeniedUnknown", status)
+	}
+}
+
+func TestAssignNeverHandsOutNetworkBroadcastOrServerAddress(t *testing.T) {
+	// A /30 has exactly two host addresses: .1 and .2. With .1 as the server
+	// address there is room for one client, and the network (.0) and broadcast
+	// (.3) addresses must never be allocated.
+	network := netip.MustParsePrefix("10.9.9.0/30")
+	auth, err := newServerAuth([]string{"alice", "bob"}, network, netip.MustParseAddr("10.9.9.1").As4())
+	if err != nil {
+		t.Fatalf("newServerAuth: %v", err)
+	}
+
+	ip, status := auth.assign("alice")
+	if status != assignOK {
+		t.Fatalf("assign(alice) = %v, want ok", status)
+	}
+	if want := netip.MustParseAddr("10.9.9.2").As4(); ip != want {
+		t.Fatalf("assign(alice) = %v, want %v", netip.AddrFrom4(ip), netip.AddrFrom4(want))
+	}
+	if _, status := auth.assign("bob"); status != assignDeniedExhausted {
+		t.Fatalf("assign(bob) = %v, want assignDeniedExhausted", status)
+	}
+}
+
+func TestAcceptInboundDropsForgedSourceAddress(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice")
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
+	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+
+	pf := newProtocolFilter()
+
+	if !tun.acceptInbound(ipv4UDP([4]byte{10, 0, 0, 2}, [4]byte{10, 0, 0, 1}), addr, pf) {
+		t.Fatalf("packet with the assigned source address was dropped")
+	}
+	if tun.acceptInbound(ipv4UDP([4]byte{10, 0, 0, 3}, [4]byte{10, 0, 0, 1}), addr, pf) {
+		t.Fatalf("packet with a forged source address was accepted")
+	}
+	if got := tun.drops.badSource.Load(); got != 1 {
+		t.Fatalf("badSource counter = %d, want 1", got)
+	}
+}
+
+func TestAcceptInboundDropsUnregisteredSource(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice")
+	stranger := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 9), Port: 5555}
+
+	if tun.acceptInbound(ipv4UDP([4]byte{10, 0, 0, 2}, [4]byte{10, 0, 0, 1}), stranger, newProtocolFilter()) {
+		t.Fatalf("packet from an unregistered address was accepted")
+	}
+	if got := tun.drops.unregistered.Load(); got != 1 {
+		t.Fatalf("unregistered counter = %d, want 1", got)
+	}
+}
+
+func TestAcceptInboundDropsTruncatedPacketWithoutPanicking(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice")
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
+	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+
+	// A 4-byte datagram whose first nibble is 4 passes the version check but is
+	// too short to carry a source address. It must be dropped, not read past.
+	short := []byte{0x45, 0x00, 0x00, 0x1c}
+	if tun.acceptInbound(short, addr, newProtocolFilter()) {
+		t.Fatalf("truncated packet was accepted")
+	}
+	if got := tun.drops.badSource.Load(); got != 1 {
+		t.Fatalf("badSource counter = %d, want 1", got)
+	}
+}
+
+func TestConcurrentForwardAndRegistration(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice", "bob")
+	pf := newProtocolFilter()
+
+	a := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
+	b := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 20000}
+	tun.registerAuthenticatedClient("alice", "10.0.0.2", a)
+	tun.registerAuthenticatedClient("bob", "10.0.0.3", b)
+
+	const iterations = 2000
+	var wg sync.WaitGroup
+
+	// Traffic for both clients, each matching its own assigned address.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		pktAlice := ipv4UDP([4]byte{10, 0, 0, 2}, [4]byte{10, 0, 0, 1})
+		pktBob := ipv4UDP([4]byte{10, 0, 0, 3}, [4]byte{10, 0, 0, 1})
+		for i := 0; i < iterations; i++ {
+			tun.acceptInbound(pktAlice, a, pf)
+			tun.acceptInbound(pktBob, b, pf)
+		}
+	}()
+
+	// Concurrent heartbeats, which take the write locks the forwarding
+	// goroutine contends with.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			tun.registerAuthenticatedClient("alice", "10.0.0.2", a)
+			tun.registerAuthenticatedClient("bob", "10.0.0.3", b)
+		}
+	}()
+
+	wg.Wait()
+
+	if n := len(tun.activeClients); n != 2 {
+		t.Fatalf("active sessions = %d, want 2", n)
+	}
+	if got := tun.drops.unregistered.Load() + tun.drops.badSource.Load(); got != 0 {
+		t.Fatalf("valid traffic was dropped: %d packets", got)
+	}
+}
+
+func TestResolveServerAddrIPv4Literal(t *testing.T) {
+	// A literal must resolve without any name lookup, so this works regardless
+	// of the host's DNS state.
+	got, err := resolveServerAddr("203.0.113.5:8000")
+	if err != nil {
+		t.Fatalf("resolveServerAddr: %v", err)
+	}
+	want := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5).To4(), Port: 8000}
+	if got.String() != want.String() {
+		t.Fatalf("resolveServerAddr = %s, want %s", got, want)
+	}
+}
+
+func TestResolveServerAddrRejectsNonIPv4Literal(t *testing.T) {
+	if _, err := resolveServerAddr("[2001:db8::1]:8000"); err == nil {
+		t.Fatal("IPv6 literal was accepted, want error")
+	}
+}
+
+func TestResolveServerAddrHostname(t *testing.T) {
+	got, err := resolveServerAddr("localhost:8000")
+	if err != nil {
+		t.Fatalf("resolveServerAddr: %v", err)
+	}
+	if !got.IP.IsLoopback() {
+		t.Fatalf("resolveServerAddr(localhost) = %s, want a loopback address", got.IP)
+	}
+	if got.Port != 8000 {
+		t.Fatalf("port = %d, want 8000", got.Port)
+	}
+}
+
+func TestResolveServerAddrRejectsMalformed(t *testing.T) {
+	for _, in := range []string{"", "203.0.113.5", ":8000", "host:notaport"} {
+		if _, err := resolveServerAddr(in); err == nil {
+			t.Errorf("resolveServerAddr(%q) succeeded, want error", in)
+		}
+	}
+}
+
+func TestLocalAddrPrefix(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		addr    string
+		network string
+		want    string
+	}{
+		{
+			// A bare address must carry the pool's prefix length, otherwise
+			// "ip addr add" installs a /32 and the endpoint has no connected
+			// route to its peers.
+			name:    "address takes the network prefix",
+			addr:    "10.0.0.1",
+			network: "10.0.0.0/24",
+			want:    "10.0.0.1/24",
+		},
+		{
+			name:    "narrower network",
+			addr:    "10.9.9.1",
+			network: "10.9.9.0/30",
+			want:    "10.9.9.1/30",
+		},
+		{
+			name:    "no address configured",
+			addr:    "",
+			network: "10.0.0.0/24",
+			want:    "",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tun := &tunnel{
+				tunLocalAddr: tt.addr,
+				tunNetwork:   netip.MustParsePrefix(tt.network),
+			}
+			if got := tun.localAddrPrefix(); got != tt.want {
+				t.Fatalf("localAddrPrefix() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseAuthMessage(t *testing.T) {
+	for _, tt := range []struct {
+		in     string
+		secret string
+		ok     bool
+	}{
+		{"auth|alice", "alice", true},
+		{"auth|a b c", "a b c", true},
+		{"auth|", "", false},
+		{"auth", "", false},
+		{"", "", false},
+		{"ping|10.0.0.2", "", false},
+	} {
+		secret, ok := parseAuthMessage([]byte(tt.in))
+		if secret != tt.secret || ok != tt.ok {
+			t.Errorf("parseAuthMessage(%q) = (%q, %v), want (%q, %v)", tt.in, secret, ok, tt.secret, tt.ok)
+		}
+	}
+}
+
+// ipv4UDP builds a minimal IPv4/UDP packet with the given source and
+// destination addresses. Only the fields the tunnel inspects are meaningful.
+func ipv4UDP(src, dst [4]byte) []byte {
+	pkt := make([]byte, 28)
+	pkt[0] = 0x45
+	pkt[9] = udp
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+	copy(pkt[12:16], src[:])
+	copy(pkt[16:20], dst[:])
+	return pkt
 }
 
 func loadClientAddrForTunnelIP(t *testing.T, tun *tunnel, tunnelIP string) *net.UDPAddr {

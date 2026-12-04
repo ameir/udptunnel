@@ -21,11 +21,15 @@
 //
 // Example server config:
 //
-//	{"TunnelAddress": "10.0.0.1", "NetworkAddress": ":8000"}
+//	{"TunnelAddress": "10.0.0.1", "TunnelNetwork": "10.0.0.0/24", "NetworkAddress": ":8000", "AllowedClients": ["alice-secret"]}
 //
 // Example client config:
 //
-//	{"TunnelAddress": "10.0.0.2", "NetworkAddress": "example.com:8000"}
+//	{"NetworkAddress": "example.com:8000", "Secret": "alice-secret"}
+//
+// The server assigns each authenticated client an address from TunnelNetwork
+// and remembers it for as long as it runs, so a client does not configure its
+// own address.
 //
 // See the TunnelConfig struct for more details.
 //
@@ -36,6 +40,10 @@
 // see github.com/dsnet/sshtunnel) on top of this simple VPN. Users of
 // udptunnel should also setup firewall rules as a secondary measure to
 // restrict malicious traffic.
+//
+// Client secrets are carried in cleartext on the same unencrypted channel,
+// so they identify clients to each other without protecting against an
+// observer or an on-path attacker.
 package main
 
 import (
@@ -47,6 +55,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path"
@@ -76,12 +85,32 @@ type TunnelConfig struct {
 	TunnelDevice string
 
 	// TunnelAddress is the private IPv4 address for the local endpoint.
-	// The client and server should have different IP addresses both in the
-	// 255.255.255.0 subnet mask.
 	//
-	// This field is required.
-	// Recommended values are 10.0.0.1 and 10.0.0.2 for the server and client.
+	// This field is required in server mode. In client mode it is ignored: the
+	// server owns the address pool, assigns an address to this client's
+	// secret, and the client applies whatever it is given.
 	TunnelAddress string
+
+	// TunnelNetwork is the private IPv4 subnet (CIDR) shared by the endpoints,
+	// such as "10.0.0.0/24". The server allocates client addresses from this
+	// pool and ignores the network and broadcast addresses.
+	//
+	// This field is required in server mode and ignored in client mode.
+	TunnelNetwork string `json:",omitempty"`
+
+	// AllowedClients lists the secrets a client may present in server mode.
+	// Each entry is an opaque string; a client is admitted when the secret it
+	// sends matches one entry exactly. Entries must be unique and must not
+	// contain '|'. Each secret is assigned one address from TunnelNetwork and
+	// that address is kept for as long as this process runs.
+	//
+	// This field is required in server mode and ignored in client mode.
+	AllowedClients []string `json:",omitempty"`
+
+	// Secret is what this client presents to authenticate in client mode.
+	//
+	// This field is required in client mode and ignored in server mode.
+	Secret string `json:",omitempty"`
 
 	// NetworkAddress is the public host and port for UDP traffic.
 	// If the host portion is empty, then the daemon is operating in
@@ -91,9 +120,9 @@ type TunnelConfig struct {
 	NetworkAddress string
 
 	// HeartbeatInterval is the interval in seconds at which the tunnel client
-	// sends a heartbeat message to the server. This keeps the client's NAT state
-	// open and, if the client's public address changed, informs the server of
-	// the new client address.
+	// re-authenticates and keeps its NAT state open. The server also expires a
+	// client that has not been heard from for a while, so this must be shorter
+	// than that timeout.
 	//
 	// This field only applies to the client.
 	// The default value is 30.
@@ -105,10 +134,12 @@ type TunnelConfig struct {
 	// single UDP_SEGMENT super-packet, and the peer's coalesced datagrams are
 	// accepted with UDP_GRO.
 	//
-	// This is the single largest throughput knob: it replaces one sendmmsg
-	// entry per packet with one per run of up to 64 packets. The wire format
-	// is unchanged, because the kernel splits super-packets into ordinary
-	// datagrams before they reach the network.
+	// It replaces one sendmmsg entry per packet with one per run of up to 64
+	// packets, and the wire format is unchanged because the kernel splits
+	// super-packets into ordinary datagrams before they reach the network.
+	// Measured end-to-end throughput with iperf3 through the tunnel is
+	// unchanged with it on or off, since the datapath is bound by the
+	// userspace copy and the TUN read/write rather than by syscall count.
 	//
 	// Disable this only if you encounter compatibility issues with a kernel
 	// that does not support UDP offloads.
@@ -154,9 +185,6 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 	if err := json.Unmarshal(c, &config); err != nil {
 		logger.Fatalf("unable to decode config: %v", err)
 	}
-	if config.TunnelAddress == "" {
-		logger.Fatal("required TunnelAddress field must be specified")
-	}
 	if config.HeartbeatInterval == nil {
 		config.HeartbeatInterval = new(uint)
 		*config.HeartbeatInterval = 30
@@ -168,6 +196,22 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		logger.Fatalf("invalid network address: %v", err)
 	}
 	serverMode := host == ""
+	if serverMode {
+		if config.TunnelAddress == "" {
+			logger.Fatal("required TunnelAddress field must be specified in server mode")
+		}
+		if config.TunnelNetwork == "" {
+			logger.Fatal("required TunnelNetwork field must be specified in server mode")
+		}
+		if len(config.AllowedClients) == 0 {
+			logger.Fatal("required AllowedClients field must be specified in server mode")
+		}
+	} else {
+		if config.Secret == "" {
+			logger.Fatal("required Secret field must be specified in client mode")
+		}
+		// An empty TunnelAddress means the client asks the server to assign one.
+	}
 
 	// Print the configuration.
 	buildVersion, buildRevision := buildInfo()
@@ -175,13 +219,23 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "\t")
+	// Secrets are shared values: log how many are configured, never the
+	// values themselves. The config is otherwise logged verbatim to identify a
+	// deployment.
+	logged := config
+	if len(logged.AllowedClients) > 0 {
+		logged.AllowedClients = []string{fmt.Sprintf("<%d redacted>", len(logged.AllowedClients))}
+	}
+	if logged.Secret != "" {
+		logged.Secret = "<redacted>"
+	}
 	if err := enc.Encode(struct {
 		TunnelConfig
 		BinaryVersion   string `json:",omitempty"`
 		BinarySHA256    string `json:",omitempty"`
 		BinaryBuildTime string
 		BinaryGitCommit string
-	}{config, buildVersion, hash, valueOrUnknown(buildTime), buildRevision}); err != nil {
+	}{logged, buildVersion, hash, valueOrUnknown(buildTime), buildRevision}); err != nil {
 		logger.Fatalf("unable to encode loaded config for logging: %v", err)
 	}
 	logger.Printf("loaded config:\n%s", b.String())
@@ -203,8 +257,13 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		closer = f.Close
 	}
 
-	if net.ParseIP(config.TunnelAddress).To4() == nil {
+	if config.TunnelAddress != "" && net.ParseIP(config.TunnelAddress).To4() == nil {
 		logger.Fatalf("private tunnel address must be valid IPv4 address")
+	}
+	if !serverMode && config.TunnelAddress != "" {
+		// The server owns the address pool, so a client cannot choose its own
+		// address. Say so rather than silently ignoring a configured value.
+		logger.Printf("ignoring TunnelAddress %s: the server assigns client addresses", config.TunnelAddress)
 	}
 
 	tunn = &tunnel{
@@ -212,12 +271,30 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		cpuProfileSeconds: config.CPUProfileSeconds,
 		server:            serverMode,
 		tunDevName:        config.TunnelDevice,
-		tunLocalAddr:      config.TunnelAddress,
 		tunMTU:            config.MTU,
 		netAddr:           config.NetworkAddress,
 		beatInterval:      time.Second * time.Duration(*config.HeartbeatInterval),
 		disableGsoGro:     config.DisableGsoGro,
+		secret:            config.Secret,
 		log:               logger,
+	}
+	if serverMode {
+		tunn.tunLocalAddr = config.TunnelAddress
+
+		network, err := netip.ParsePrefix(config.TunnelNetwork)
+		if err != nil || !network.Addr().Is4() {
+			logger.Fatalf("TunnelNetwork must be a valid IPv4 CIDR, such as 10.0.0.0/24")
+		}
+		tunn.tunNetwork = network.Masked()
+		serverIP, err := netip.ParseAddr(config.TunnelAddress)
+		if err != nil {
+			logger.Fatalf("private tunnel address must be valid IPv4 address")
+		}
+		auth, err := newServerAuth(config.AllowedClients, network, serverIP.As4())
+		if err != nil {
+			logger.Fatalf("invalid client authorization config: %v", err)
+		}
+		tunn.auth = auth
 	}
 	return tunn, logger, closer
 }

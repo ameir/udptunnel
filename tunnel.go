@@ -5,14 +5,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -41,13 +42,52 @@ type logger interface {
 type tunnel struct {
 	server            bool
 	tunDevName        string
-	tunLocalAddr      string
 	tunMTU            int
 	netAddr           string
 	beatInterval      time.Duration
 	disableGsoGro     bool
 	cpuProfile        string
 	cpuProfileSeconds int
+
+	// tunNetwork is the tunnel subnet, used to give the server's own address a
+	// prefix length. Without one, "ip addr add" installs a /32 and the endpoint
+	// has no connected route to the rest of the subnet.
+	tunNetwork netip.Prefix
+
+	// tunLocalAddr is the address configured on the tunnel device. In server
+	// mode it is fixed by the config before any goroutine starts. In client
+	// mode it is empty until the server assigns one, which the control goroutine
+	// applies; from then on the outbound goroutine reads it, so access goes
+	// through localAddr and applyLocalAddr.
+	localAddrMu  sync.RWMutex
+	tunLocalAddr string
+
+	// secret is what this client presents in client mode.
+	secret string
+
+	// auth is the server's allow-list and address allocation table. It is nil
+	// in client mode.
+	auth *serverAuth
+
+	// ctx is retained so control-plane replies can suppress errors caused by
+	// shutdown instead of logging them as faults.
+	ctx context.Context
+
+	// replyTo writes control-plane replies. It is the same socket the datapath
+	// uses; concurrent datagram writes are safe.
+	replyTo *net.UDPConn
+
+	// assignCh and denyCh carry control-plane replies from the inbound
+	// goroutine (which must never block) to the control goroutine (which can
+	// run "ip addr add" or shut down). Both are buffered so the handoff never
+	// stalls the datapath.
+	assignCh chan netip.Prefix
+	denyCh   chan string
+
+	// drops counts packets rejected on the hot path. Incrementing an atomic is
+	// the entire cost of a rejected packet: no logging, no formatting, no
+	// allocation, so a flood of junk cannot turn into a flood of work.
+	drops dropStats
 
 	log logger
 
@@ -61,10 +101,27 @@ type tunnel struct {
 	tunnelIPtoClient *sync.Map // Key: client tunnel IP ([4]byte). Value: *net.UDPAddr (client public UDP Addr)
 }
 
+// dropStats counts rejected inbound packets by reason. The counts are reported
+// periodically and reset, so an operator sees a sustained flood as a rate
+// without the datapath logging once per packet.
+type dropStats struct {
+	unregistered atomic.Uint64 // no authenticated session for the source address
+	badSource    atomic.Uint64 // source address differs from the assigned one
+	badPacket    atomic.Uint64 // too short to be IPv4, or not IPv4/unsupported
+	control      atomic.Uint64 // unrecognised control message
+	denied       atomic.Uint64 // auth request refused
+}
+
 type clientSession struct {
 	mu         sync.Mutex
-	tunnelIP   string // Client's private/tunnel IP, learned from its heartbeat
+	secret     string // Secret that authenticated this session
+	tunnelIP   string // Client's private/tunnel IP, as assigned by the server
 	lastActive time.Time
+
+	// assigned holds the client's assigned tunnel IP as a network-order uint32
+	// so the inbound data path can compare a packet's source address without
+	// taking session.mu. Zero means the client is not registered yet.
+	assigned atomic.Uint32
 }
 
 type discardLogger struct{}
@@ -74,7 +131,6 @@ func (discardLogger) Printf(string, ...interface{}) {}
 
 // serverClientStaleTimeout defines how long before an inactive client session is removed by the server.
 const serverClientStaleTimeout = 90 * time.Second
-const pingPrefix = "ping|"
 
 // defaultTunnelMTU is the safe default across tunnels and PPPoE paths. The
 // largest MTU that avoids outer fragmentation on a clean 1500-byte path is
@@ -92,9 +148,11 @@ func (t *tunnel) run(ctx context.Context) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
+	t.ctx = ctx
+
 	if t.server {
-		// Server mode learns clients from heartbeats and routes outbound TUN
-		// packets by destination tunnel IP.
+		// Server mode learns clients from authenticated control messages and
+		// routes outbound TUN packets by destination tunnel IP.
 		t.activeClients = make(map[netip.AddrPort]*clientSession)
 		t.tunnelIPtoClient = &sync.Map{}
 		wg.Add(2)
@@ -106,7 +164,20 @@ func (t *tunnel) run(ctx context.Context) {
 			defer wg.Done()
 			t.logConnectedClients(ctx, 10*time.Minute)
 		}()
+	} else {
+		// The client receives its address from the inbound goroutine but must
+		// apply it from this goroutine, because "ip addr add" blocks.
+		t.assignCh = make(chan netip.Prefix, 1)
+		t.denyCh = make(chan string, 1)
 	}
+
+	// Both modes count rejected packets on the hot path, so both must report
+	// them, otherwise the counters accumulate invisibly.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		t.reportDrops(ctx, 30*time.Second)
+	}()
 
 	mtu := t.tunMTU
 	if mtu <= 0 {
@@ -134,12 +205,16 @@ func (t *tunnel) run(ctx context.Context) {
 		}
 	}()
 
-	// Setup Linux IP properties.
-	if err := exec.Command("ip", "addr", "add", t.tunLocalAddr+"/24", "dev", name).Run(); err != nil {
-		t.log.Fatalf("ip addr error: %v", err)
-	}
+	// Setup Linux IP properties. The server knows its address up front and
+	// applies it now. A client learns its address from the server, so its
+	// device comes up without one and applyAssignedAddress adds it later.
 	if err := exec.Command("ip", "link", "set", "dev", name, "up").Run(); err != nil {
 		t.log.Fatalf("ip link error: %v", err)
+	}
+	if addr := t.localAddrPrefix(); addr != "" {
+		if err := t.addTunnelAddress(name, addr); err != nil {
+			t.log.Fatalf("ip addr error: %v", err)
+		}
 	}
 
 	// Create a new UDP socket.
@@ -175,6 +250,7 @@ func (t *tunnel) run(ctx context.Context) {
 		}
 	}
 	udpSender := newUDPBatchSender(sock, gsoEnabled)
+	t.replyTo = sock
 
 	// TODO(dsnet): We should drop root privileges at this point since the
 	// TUN device and UDP socket have been set up. However, there is no good
@@ -184,78 +260,78 @@ func (t *tunnel) run(ctx context.Context) {
 	// On the client, start some goroutines to accommodate for the dynamically
 	// changing environment that the client may be in.
 	if !t.server {
-		// Pre-allocate heartbeat message (tunLocalAddr never changes).
-		heartbeatMsg := []byte(pingPrefix + t.tunLocalAddr)
-
 		// Keep this goroutine separate from forwarding so DNS changes and NAT
 		// refreshes happen even when no tunnel payload is flowing.
 		beatInterval := t.beatInterval
 		if beatInterval == 0 {
 			beatInterval = 30 * time.Second
 		}
+		// A denial is terminal: the secret is not in the server's
+		// allow-list and retrying cannot change that, so stop rather than
+		// silently spinning. Other failures (no address yet, network trouble)
+		// are retried quickly because there is no tunnel traffic to keep alive.
+		const retryInterval = 2 * time.Second
 
-		// Resolve the server address once synchronously before the outbound
+		// Resolve the server address once, synchronously, before the outbound
 		// forwarder starts. Otherwise the very first packets would be dropped
 		// because serverUDPAddr is still nil until the heartbeat goroutine runs.
-		if raddr, err := net.ResolveUDPAddr("udp4", t.netAddr); err != nil {
-			t.log.Printf("error resolving server address: %v", err)
-		} else {
-			t.updateServerUDPAddr(raddr)
+		//
+		// This happens exactly once: the server address is assumed to be stable,
+		// so there is no periodic re-resolution. That also keeps it consistent
+		// with the host route pinned below, which is installed once.
+		raddr, err := resolveServerAddr(t.netAddr)
+		if err != nil {
+			t.log.Fatalf("error resolving server address %q: %v", t.netAddr, err)
 		}
+		t.updateServerUDPAddr(raddr)
 
 		// This single goroutine handles all periodic client-side tasks:
-		// 1. Resolves the server's DNS address to handle dynamic IP changes.
-		// 2. Sends periodic heartbeats (if configured) to maintain NAT state.
+		// 1. Authenticates and repeats the request until an address is assigned.
+		// 2. Applies the assigned address and then keeps NAT state alive.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			const dnsCacheInterval = 5 * time.Minute
 
-			var cachedAddr *net.UDPAddr
-			var lastResolve time.Time
+			var assigned bool
 
-			resolve := func() error {
-				raddr, err := net.ResolveUDPAddr("udp4", t.netAddr)
-				if err != nil {
-					t.log.Printf("error resolving server address: %v", err)
-					return err
-				}
-				cachedAddr = raddr
-				lastResolve = time.Now()
-				t.updateServerUDPAddr(raddr)
-				return nil
-			}
-
-			sendHeartbeat := func() error {
-				if cachedAddr == nil || time.Since(lastResolve) > dnsCacheInterval {
-					if err := resolve(); err != nil {
-						return err
-					}
-				}
-				if _, err := sock.WriteToUDPAddrPort(heartbeatMsg, cachedAddr.AddrPort()); err != nil {
-					return err
-				}
-				t.log.Printf("sent client heartbeat: %v", cachedAddr)
-				return nil
-			}
-
-			if err := sendHeartbeat(); err != nil {
-				if err := resolve(); err == nil {
-					_ = sendHeartbeat()
+			send := func() {
+				if _, err := sock.WriteToUDPAddrPort([]byte(authPrefix+t.secret), raddr.AddrPort()); err != nil && !isDone(ctx) {
+					t.log.Printf("client auth send error: %v", err)
 				}
 			}
 
-			ticker := time.NewTicker(beatInterval)
-			defer ticker.Stop()
+			send()
+
 			for {
+				delay := beatInterval
+				if !assigned {
+					delay = retryInterval
+				}
+				timer := time.NewTimer(delay)
 				select {
 				case <-ctx.Done():
+					timer.Stop()
 					return
-				case <-ticker.C:
-					if err := sendHeartbeat(); err != nil && !isDone(ctx) {
-						t.log.Printf("client heartbeat send error: %v", err)
-						cachedAddr = nil
+				case prefix := <-t.assignCh:
+					// The address is applied here because "ip addr add" blocks,
+					// and this goroutine is the only one allowed to block.
+					timer.Stop()
+					if assigned {
+						continue
 					}
+					if err := t.addTunnelAddress(name, prefix.String()); err != nil {
+						t.log.Fatalf("ip addr error applying assigned address %s: %v", prefix, err)
+					}
+					t.applyLocalAddr(prefix.Addr().String())
+					assigned = true
+					t.log.Printf("applied assigned tunnel address %s", prefix)
+				case reason := <-t.denyCh:
+					// The secret is not in the server's allow-list. Retrying
+					// cannot change that, so fail loudly instead of idling.
+					timer.Stop()
+					t.log.Fatalf("server denied this client: %s", reason)
+				case <-timer.C:
+					send()
 				}
 			}
 		}()
@@ -285,9 +361,10 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 	batch := tunBatchSize(iface)
 	var parsedServerLocalTunIP net.IP
 	if t.server {
-		parsedServerLocalTunIP = net.ParseIP(t.tunLocalAddr)
+		localAddr := t.localAddr()
+		parsedServerLocalTunIP = net.ParseIP(localAddr)
 		if parsedServerLocalTunIP == nil {
-			t.log.Fatalf("failed to parse server's local tunnel IP: %s", t.tunLocalAddr)
+			t.log.Fatalf("failed to parse server's local tunnel IP: %s", localAddr)
 		}
 		parsedServerLocalTunIP = parsedServerLocalTunIP.To4()
 	}
@@ -494,6 +571,50 @@ func tunBatchSize(iface tun.Device) int {
 	return n
 }
 
+// addTunnelAddress assigns addr (with its prefix length, e.g. "10.0.0.2/24")
+// to the tunnel device. "replace" is used rather than "add" so this is
+// idempotent: applying the same address twice succeeds, which matters when a
+// client re-applies the assignment it was given.
+func (t *tunnel) addTunnelAddress(dev, addr string) error {
+	out, err := exec.Command("ip", "addr", "replace", addr, "dev", dev).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+// localAddrPrefix returns the server's address with the tunnel network's prefix
+// length, which is the form "ip addr add" needs. The prefix installs the
+// connected route for the subnet; a bare address would be treated as a /32 and
+// leave the endpoint unable to route to its peers.
+func (t *tunnel) localAddrPrefix() string {
+	addr := t.localAddr()
+	if addr == "" || !t.tunNetwork.IsValid() {
+		return addr
+	}
+	ip, err := netip.ParseAddr(addr)
+	if err != nil || !ip.Is4() {
+		return addr
+	}
+	return netip.PrefixFrom(ip, t.tunNetwork.Bits()).String()
+}
+
+// localAddr returns the address configured on the tunnel device.
+func (t *tunnel) localAddr() string {
+	t.localAddrMu.RLock()
+	defer t.localAddrMu.RUnlock()
+	return t.tunLocalAddr
+}
+
+// applyLocalAddr records the address the server assigned to this client. The
+// control goroutine writes it while the outbound goroutine may read it, so it is
+// guarded like any other cross-goroutine state.
+func (t *tunnel) applyLocalAddr(addr string) {
+	t.localAddrMu.Lock()
+	t.tunLocalAddr = addr
+	t.localAddrMu.Unlock()
+}
+
 // writeTunPacket hands bufs to the device. Each buffer begins virtioNetHdrLen
 // bytes of headroom before its packet data; the device writes the virtio header
 // into that space and then transmits from offset virtioNetHdrLen.
@@ -502,41 +623,56 @@ func writeTunPacket(iface tun.Device, bufs [][]byte) error {
 	return err
 }
 
-// acceptInbound applies the per-packet inbound rules: heartbeat handling,
-// client registration, and the protocol filter. It reports whether the packet
-// should be written to the TUN device.
+// acceptInbound applies the per-packet inbound rules: control message handling,
+// client registration, source address enforcement, and the protocol filter. It
+// reports whether the packet should be written to the TUN device.
+//
+// This runs once per packet, so the reject paths only bump counters. Nothing
+// here logs, formats, or allocates: a flood of junk must cost arithmetic, not
+// work. Rejections are summarised periodically by reportDrops.
 func (t *tunnel) acceptInbound(payload []byte, raddr *net.UDPAddr, pf *protocolFilter) bool {
 	if len(payload) == 0 {
 		return false
 	}
 	if t.server {
-		ipPkt := ipPacket(payload)
-		if ipPkt.Version() != 4 {
-			// Heartbeats are deliberately non-IP control messages carried on
-			// the same UDP socket as tunneled packets.
-			if strings.HasPrefix(string(payload), pingPrefix) {
-				clientTunIP := strings.TrimPrefix(string(payload), pingPrefix)
-				parsedTunIP := net.ParseIP(clientTunIP)
-				if parsedTunIP == nil || parsedTunIP.To4() == nil {
-					t.log.Printf("ignoring heartbeat with invalid tunnel IP %q from %s", clientTunIP, raddr)
-					return false
-				}
-				t.registerClientHeartbeat(clientTunIP, raddr)
-				return false
+		if payload[0]>>4 != 4 {
+			// Control messages are non-IP datagrams on the same socket, so they
+			// cannot be confused with (or injected as) tunnel traffic.
+			if hasPrefix(payload, authPrefix) {
+				t.handleAuthRequest(payload, raddr)
+			} else {
+				t.drops.badPacket.Add(1)
 			}
-			t.log.Printf("Received non-IPv4 data packet from %s. Dropping.", raddr)
 			return false
 		}
-
-		// Only accept tunneled data from a client that has registered itself
-		// with a heartbeat, so arbitrary hosts cannot inject packets.
-		t.activeClientsMu.RLock()
-		_, ok := t.activeClients[raddr.AddrPort()]
-		t.activeClientsMu.RUnlock()
-		if !ok {
-			t.log.Printf("dropping inbound data from unregistered client: %s", raddr)
+		// Only accept tunneled data from a client that authenticated, and only
+		// when the packet's source address is the one that client was assigned.
+		// The outer UDP address selects the session; it is the one address a
+		// client cannot forge without being on-path and breaking its own path
+		// back. The inner source address is entirely client-controlled, so it
+		// is checked against the assignment rather than trusted.
+		session := t.lookupSession(raddr)
+		if session == nil {
+			t.drops.unregistered.Add(1)
 			return false
 		}
+		src, ok := ipPacket(payload).sourceUint32()
+		if !ok || src == 0 || src != session.assigned.Load() {
+			t.drops.badSource.Add(1)
+			return false
+		}
+	} else if payload[0]>>4 != 4 {
+		// Client mode: the only non-IP datagrams expected are the server's
+		// replies to this client's auth requests.
+		switch {
+		case hasPrefix(payload, assignPrefix):
+			t.handleAssignment(payload)
+		case hasPrefix(payload, denyPrefix):
+			t.handleDenial(payload)
+		default:
+			t.drops.control.Add(1)
+		}
+		return false
 	}
 
 	if pf.Filter(payload) {
@@ -545,24 +681,70 @@ func (t *tunnel) acceptInbound(payload []byte, raddr *net.UDPAddr, pf *protocolF
 	return true
 }
 
-func (t *tunnel) registerClientHeartbeat(clientTunIP string, raddr *net.UDPAddr) {
-	if t.log == nil {
-		t.log = discardLogger{}
-	}
-	parsedTunIP := net.ParseIP(clientTunIP)
-	if parsedTunIP == nil || parsedTunIP.To4() == nil {
-		t.log.Printf("ignoring heartbeat with invalid tunnel IP %q from %s", clientTunIP, raddr)
+// lookupSession returns the session registered for an outer UDP address, or nil
+// if the client has not authenticated. It is a read-locked map lookup, matching
+// the cost this check had before authentication existed.
+func (t *tunnel) lookupSession(raddr *net.UDPAddr) *clientSession {
+	t.activeClientsMu.RLock()
+	session := t.activeClients[raddr.AddrPort()]
+	t.activeClientsMu.RUnlock()
+	return session
+}
+
+// handleAuthRequest authenticates a client's control message and answers with
+// the address assigned to its secret. It runs on the inbound goroutine, so
+// it must not block: the reply is a single datagram on the same socket, and any
+// work that can block (applying an address) is handed to the control goroutine.
+func (t *tunnel) handleAuthRequest(payload []byte, raddr *net.UDPAddr) {
+	secret, ok := parseAuthMessage(payload)
+	if !ok {
+		t.drops.control.Add(1)
 		return
 	}
-	if t.activeClients == nil {
-		t.activeClients = make(map[netip.AddrPort]*clientSession)
-	}
-	if t.tunnelIPtoClient == nil {
-		t.tunnelIPtoClient = &sync.Map{}
+
+	ip, status := t.auth.assign(secret)
+	if status != assignOK {
+		// Not logged per event: an unauthenticated peer controls how often this
+		// is reached, and the periodic drop report makes a sustained attack
+		// visible without letting it drive log volume.
+		t.drops.denied.Add(1)
+		t.reply(raddr, denyPrefix+status.String())
+		return
 	}
 
+	assigned := t.auth.prefix(ip)
+	t.registerAuthenticatedClient(secret, netip.AddrFrom4(ip).String(), raddr)
+	t.reply(raddr, assignPrefix+assigned.String())
+}
+
+// reply sends one control-plane datagram, ignoring errors caused by shutdown.
+func (t *tunnel) reply(raddr *net.UDPAddr, msg string) {
+	if _, err := t.replyTo.WriteToUDPAddrPort([]byte(msg), raddr.AddrPort()); err != nil && !isDone(t.ctx) {
+		t.log.Printf("error sending control reply to %s: %v", raddr, err)
+	}
+}
+
+// registerAuthenticatedClient records the binding between a client's public
+// address, its assigned tunnel IP and the session used by the data path. The
+// address was chosen by the server before this call.
+func (t *tunnel) registerAuthenticatedClient(secret, clientTunIP string, raddr *net.UDPAddr) {
+	parsedTunIP := net.ParseIP(clientTunIP).To4()
+	if parsedTunIP == nil {
+		t.log.Printf("ignoring assignment with invalid tunnel IP %q", clientTunIP)
+		return
+	}
 	tunIPKey := ip4Key(parsedTunIP)
 	clientKey := raddr.AddrPort()
+
+	// A secret identifies one device. If it now arrives from a different
+	// public address, the device moved: keep only the newest session so this
+	// secret's tunnel address is never held by two sessions at once. A
+	// second host using the same secret is indistinguishable from a move,
+	// and appears here as a log line rather than as silent traffic sharing.
+	if previous, moved := t.auth.bind(secret, clientKey); moved {
+		t.evictSession(previous)
+		t.log.Printf("secret %q moved from %s to %s", secret, previous, clientKey)
+	}
 
 	var session *clientSession
 	t.activeClientsMu.Lock()
@@ -573,28 +755,125 @@ func (t *tunnel) registerClientHeartbeat(clientTunIP string, raddr *net.UDPAddr)
 	}
 	t.activeClientsMu.Unlock()
 	if !loaded {
-		t.log.Printf("new client connected: public=%s", raddr)
+		t.log.Printf("client authenticated: public=%s tunnel=%s secret=%q", raddr, clientTunIP, secret)
 	}
 
 	session.mu.Lock()
 	previousTunnelIP := session.tunnelIP
 	session.lastActive = time.Now()
+	session.secret = secret
 	session.tunnelIP = clientTunIP
+	session.assigned.Store(binary.BigEndian.Uint32(tunIPKey[:]))
 	session.mu.Unlock()
 
 	if previousTunnelIP != "" && previousTunnelIP != clientTunIP {
 		t.tunnelIPtoClient.Delete(ip4KeyFromString(previousTunnelIP))
 	}
 
-	currentAddr, _ := t.tunnelIPtoClient.Load(tunIPKey)
-	currentUDPAddr, _ := currentAddr.(*net.UDPAddr)
-	if currentUDPAddr == nil ||
-		!currentUDPAddr.IP.Equal(raddr.IP) ||
-		currentUDPAddr.Port != raddr.Port ||
-		currentUDPAddr.Zone != raddr.Zone {
-		t.tunnelIPtoClient.Store(tunIPKey, raddr)
-		t.log.Printf("Updated tunnel IP for %s to %s", raddr, clientTunIP)
+	// The newest session for this secret is now the only route to its
+	// address, so point the outbound mapping at it.
+	t.tunnelIPtoClient.Store(tunIPKey, raddr)
+}
+
+// evictSession removes a client session immediately, dropping the route to its
+// tunnel address if that session still owned it. It is used when a secret
+// moves to a new public address, so the old address stops being accepted on the
+// next packet rather than after the stale timeout.
+func (t *tunnel) evictSession(addr netip.AddrPort) {
+	t.activeClientsMu.Lock()
+	session, ok := t.activeClients[addr]
+	delete(t.activeClients, addr)
+	t.activeClientsMu.Unlock()
+	if !ok {
+		return
 	}
+
+	session.mu.Lock()
+	tunIP := session.tunnelIP
+	session.mu.Unlock()
+
+	tunIPKey := ip4KeyFromString(tunIP)
+	if current, ok := t.tunnelIPtoClient.Load(tunIPKey); ok {
+		if currentAddr, ok := current.(*net.UDPAddr); ok && currentAddr.AddrPort() == addr {
+			t.tunnelIPtoClient.Delete(tunIPKey)
+		}
+	}
+}
+
+// handleAssignRequest handles a server's reply to this client's auth request.
+// It runs on the inbound goroutine, so it only hands the prefix to the control
+// goroutine, which does the blocking "ip addr add".
+func (t *tunnel) handleAssignment(payload []byte) {
+	prefix, ok := parseAssignMessage(payload)
+	if !ok {
+		t.drops.control.Add(1)
+		return
+	}
+	select {
+	case t.assignCh <- prefix:
+	default:
+		// A pending assignment has not been applied yet; the request repeats
+		// anyway, so dropping this duplicate is correct and never blocks.
+	}
+}
+
+// handleDenial stops the client after the server refuses its secret.
+// Retrying cannot change the outcome, so failing loudly beats spinning.
+func (t *tunnel) handleDenial(payload []byte) {
+	select {
+	case t.denyCh <- parseDenyMessage(payload):
+	default:
+	}
+}
+
+// reportDrops periodically summarises rejected inbound packets and clears the
+// counters, so a flood shows up as a rate rather than one log line per packet.
+func (t *tunnel) reportDrops(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			entry := func(name string, c *atomic.Uint64) {
+				if n := c.Swap(0); n > 0 {
+					t.log.Printf("dropped %d %s in the last %v", n, name, interval)
+				}
+			}
+			entry("unregistered packets", &t.drops.unregistered)
+			entry("packets with a non-assigned source", &t.drops.badSource)
+			entry("malformed or unsupported packets", &t.drops.badPacket)
+			entry("unrecognised control messages", &t.drops.control)
+			entry("denied clients", &t.drops.denied)
+		}
+	}
+}
+
+// resolveServerAddr resolves "host:port" to a UDP address, accepting both an
+// IPv4 literal and a hostname. A literal is parsed directly so it never touches
+// DNS, which is the common configuration and keeps startup independent of
+// resolver state.
+func resolveServerAddr(addr string) (*net.UDPAddr, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if host == "" {
+		return nil, fmt.Errorf("%q has no host", addr)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		ip4 := ip.To4()
+		if ip4 == nil {
+			return nil, fmt.Errorf("%q is not an IPv4 address", host)
+		}
+		portNum, err := net.LookupPort("udp", port)
+		if err != nil {
+			return nil, err
+		}
+		return &net.UDPAddr{IP: ip4, Port: portNum}, nil
+	}
+	return net.ResolveUDPAddr("udp4", addr)
 }
 
 func (t *tunnel) loadServerUDPAddr() *net.UDPAddr {
@@ -633,13 +912,14 @@ func (t *tunnel) cleanupStaleClients(ctx context.Context, staleTimeout time.Dura
 			type staleEntry struct {
 				key      netip.AddrPort
 				tunnelIP string
+				secret   string
 			}
 			var stale []staleEntry
 			t.activeClientsMu.RLock()
 			for key, session := range t.activeClients {
 				session.mu.Lock()
 				if now.Sub(session.lastActive) > staleTimeout {
-					stale = append(stale, staleEntry{key: key, tunnelIP: session.tunnelIP})
+					stale = append(stale, staleEntry{key: key, tunnelIP: session.tunnelIP, secret: session.secret})
 				}
 				session.mu.Unlock()
 			}
@@ -671,6 +951,12 @@ func (t *tunnel) cleanupStaleClients(ctx context.Context, staleTimeout time.Dura
 						} else {
 							t.log.Printf("Public IP for tunnel IP %s changed from %s to %s", entry.tunnelIP, entry.key, raddr)
 						}
+					}
+
+					// Forget the secret's address so its next connection is
+					// treated as fresh rather than as a move from this session.
+					if entry.secret != "" {
+						t.auth.release(entry.secret, entry.key)
 					}
 				} else {
 					session.mu.Unlock()
@@ -728,7 +1014,3 @@ func ip4Key(ip net.IP) [4]byte {
 func ip4KeyFromString(s string) [4]byte {
 	return ip4Key(net.ParseIP(s))
 }
-
-// unusedBinary keeps the encoding/binary import meaningful if the file is later
-// trimmed; packet length parsing lives in callers.
-var _ = binary.BigEndian
