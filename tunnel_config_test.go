@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/netip"
 	"testing"
 	"time"
@@ -215,5 +216,30 @@ func TestTunnelDevicePrefersActualName(t *testing.T) {
 	}
 	if got := (&tunnel{}).tunnelDevice(); got != "" {
 		t.Fatalf("tunnelDevice() = %q, want empty", got)
+	}
+}
+
+func TestConfigUsesServerField(t *testing.T) {
+	// The UDP endpoint is "Server" now. Decoding the old "NetworkAddress" key
+	// silently leaves Server empty, so the config would fail later with a
+	// confusing "missing port" error; assert the new key is what populates it.
+	for _, tt := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"server mode", `{"Server":":8000"}`, ":8000"},
+		{"client mode", `{"Server":"example.com:8000"}`, "example.com:8000"},
+		{"old key ignored", `{"NetworkAddress":":8000"}`, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var config TunnelConfig
+			if err := json.Unmarshal([]byte(tt.raw), &config); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if config.Server != tt.want {
+				t.Fatalf("Server = %q, want %q", config.Server, tt.want)
+			}
+		})
 	}
 }

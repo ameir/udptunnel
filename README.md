@@ -39,12 +39,12 @@ Create a server configuration file:
 {
 	"TunnelAddress": "10.0.0.1",
 	"TunnelNetwork": "10.0.0.0/24",
-	"NetworkAddress": ":8000",
+	"Server": ":8000",
 	"AllowedClients": ["alice:hunter2", "bob:correct-horse"]
 }
 ```
 
-The `NetworkAddress` with an empty host indicates that the daemon is operating
+The `Server` address with an empty host indicates that the daemon is operating
 in server mode. The server binds the specified UDP port, authenticates clients
 against `AllowedClients`, and assigns each one an address from `TunnelNetwork`.
 
@@ -58,7 +58,7 @@ Create a client configuration file:
 
 ```javascript
 {
-	"NetworkAddress": "server.example.com:8000",
+	"Server": "server.example.com:8000",
 	"Secret": "alice:hunter2",
 	"HeartbeatInterval": 30
 }
@@ -206,7 +206,7 @@ The configuration file is JSON. Supported fields are:
   address to its current default route so that replacing the default route with
   the tunnel does not loop the outer UDP packets back into it. Set this to
   `true` to skip that and manage the host route yourself.
-* `NetworkAddress`: Required UDP address. Use `":PORT"` for server mode and
+* `Server`: Required UDP address. Use `":PORT"` for server mode and
   `"HOST:PORT"` for client mode.
 * `HeartbeatInterval`: Optional client heartbeat interval in seconds. The
   default is `30`. It must be at most `60`, because the server expires a client
@@ -317,7 +317,7 @@ every 30 seconds for packets it rejected.
 
 * **Keep router logs and DNS light.** Leaving `LogFile` unset avoids writing the
   periodic drop and client summaries to flash; if you set it, point it at tmpfs.
-  Use the VPS's IP literal in `NetworkAddress`: it is stable and avoids a DNS
+  Use the VPS's IP literal in `Server`: it is stable and avoids a DNS
   lookup at startup, which happens exactly once.
 
 * **Heartbeats and NAT.** The default 30-second heartbeat (maximum 60) keeps

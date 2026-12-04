@@ -14,18 +14,18 @@
 //
 // The udptunnel is setup by running it on two different hosts, one in a server
 // configuration, and the other in client configuration. The difference between
-// a server or client is determined by the NetworkAddress field in the
+// a server or client is determined by the Server field in the
 // configuration. If the address has an empty host portion, then the daemon
 // operates in server mode. Otherwise, the daemon operates in client mode and
 // will use the host to dial the server.
 //
 // Example server config:
 //
-//	{"TunnelAddress": "10.0.0.1", "TunnelNetwork": "10.0.0.0/24", "NetworkAddress": ":8000", "AllowedClients": ["alice-secret"]}
+//	{"TunnelAddress": "10.0.0.1", "TunnelNetwork": "10.0.0.0/24", "Server": ":8000", "AllowedClients": ["alice-secret"]}
 //
 // Example client config:
 //
-//	{"NetworkAddress": "example.com:8000", "Secret": "alice-secret"}
+//	{"Server": "example.com:8000", "Secret": "alice-secret"}
 //
 // The server assigns each authenticated client an address from TunnelNetwork
 // and remembers it for as long as it runs, so a client does not configure its
@@ -120,12 +120,12 @@ type TunnelConfig struct {
 	// This field only applies to the client and defaults to false.
 	NoServerRoute bool `json:",omitempty"`
 
-	// NetworkAddress is the public host and port for UDP traffic.
+	// Server is the public host and port for UDP traffic.
 	// If the host portion is empty, then the daemon is operating in
 	// server mode and will bind on the specified port (e.g., ":8000").
 	// Otherwise, the daemon is operating in client mode and will use the
 	// specified host to communicate with the server (e.g., "example.com:8000").
-	NetworkAddress string
+	Server string
 
 	// HeartbeatInterval is the interval in seconds at which the tunnel client
 	// re-authenticates and keeps its NAT state open. The server expires a client
@@ -207,9 +207,9 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 	}
 	// A blank host means ListenPacket binds locally as a server; any host means
 	// the client resolves that endpoint once at startup and sends traffic to it.
-	host, _, err := net.SplitHostPort(config.NetworkAddress)
+	host, _, err := net.SplitHostPort(config.Server)
 	if err != nil {
-		logger.Fatalf("invalid network address: %v", err)
+		logger.Fatalf("invalid Server address: %v", err)
 	}
 	serverMode := host == ""
 	if serverMode {
@@ -302,7 +302,7 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		server:            serverMode,
 		tunDevName:        config.TunnelDevice,
 		tunMTU:            config.MTU,
-		netAddr:           config.NetworkAddress,
+		netAddr:           config.Server,
 		beatInterval:      beatInterval,
 		disableGsoGro:     config.DisableGsoGro,
 		secret:            config.Secret,

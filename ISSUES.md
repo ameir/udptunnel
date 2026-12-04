@@ -58,7 +58,7 @@ addresses via netlink.
 ### 5. [BY DESIGN] The client assumes one stable server `IP:port`
 
 Changing the server IP without restarting the client is intentionally
-unsupported (`README.md:61-66`). The client resolves `NetworkAddress` once at
+unsupported (`README.md:61-66`). The client resolves `Server` once at
 startup (`resolveServerAddr` + `pinServerRoute`, `tunnel.go:370-388`) into an
 immutable `serverUDPAddr *net.UDPAddr` (`tunnel.go:114-117`, `1261-1267`), and
 drops datagrams from any other `IP:port` (`fromServer`/`udpAddrEqual`,
