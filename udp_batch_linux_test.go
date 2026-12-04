@@ -364,3 +364,31 @@ func TestUDPBatchSenderSyscallError(t *testing.T) {
 		t.Skip("write unexpectedly succeeded; cannot exercise the failure path here")
 	}
 }
+
+func TestCoalesceIsAllocationFree(t *testing.T) {
+	conn := listenUDPTestSocket(t)
+	defer conn.Close()
+
+	dst := conn.LocalAddr().(*net.UDPAddr)
+	payload := bytes.Repeat([]byte{0x45}, 1420)
+	packets := []udpPacket{
+		{data: payload, addr: dst},
+		{data: payload, addr: dst},
+		{data: payload, addr: dst},
+		{data: payload[:400], addr: dst},
+	}
+
+	for _, gso := range []bool{false, true} {
+		sender := newUDPBatchSender(conn, gso)
+		// Warm up once, then verify steady-state batches allocate nothing.
+		sender.coalesce(packets)
+		if allocs := testing.AllocsPerRun(100, func() {
+			msgs, counts := sender.coalesce(packets)
+			if len(msgs) == 0 || len(counts) == 0 {
+				t.Fatal("coalesce returned empty batch")
+			}
+		}); allocs != 0 {
+			t.Fatalf("coalesce(gso=%v) allocates %v times per call, want 0", gso, allocs)
+		}
+	}
+}

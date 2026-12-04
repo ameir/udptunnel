@@ -1,30 +1,43 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Control messages are non-IP datagrams carried on the same UDP socket as
 // tunneled traffic, so they can never be mistaken for, or injected as, tunnel
-// payload. A client authenticates by presenting its secret; the server
-// answers with the address it has assigned to that secret.
+// payload. A client authenticates by presenting its secret and a random nonce;
+// when the source address is not already verified for that secret, the server
+// returns a short-lived challenge bound to the secret and source address before
+// registering or evicting any session.
 //
-//	client -> server: "auth|<secret>"
-//	server -> client: "assign|<address>/<prefix>"
-//	server -> client: "deny|<reason>"
+//	client -> server: "auth|<secret>|<nonce>"
+//	server -> client: "challenge|<nonce>|<token>"
+//	client -> server: "auth|<secret>|<nonce>|<token>"
+//	server -> client: "assign|<nonce>|<address>/<prefix>"
+//	server -> client: "deny|<nonce>|<reason>"
 //
 // The address is deliberately absent from the client message. The server owns
 // the address pool, so it is the only party that decides an address, and it
 // remembers the decision for as long as it runs. A client cannot influence its
 // address by asking for one.
 const (
-	authPrefix   = "auth|"
-	assignPrefix = "assign|"
-	denyPrefix   = "deny|"
+	authPrefix      = "auth|"
+	challengePrefix = "challenge|"
+	assignPrefix    = "assign|"
+	denyPrefix      = "deny|"
+
+	challengeTTL = 15 * time.Second
 )
 
 // hasPrefix reports whether p begins with prefix. It avoids the allocation that
@@ -64,6 +77,14 @@ func (s assignStatus) String() string {
 	}
 }
 
+const (
+	// minPoolBits and maxPoolBits bound TunnelNetwork. A prefix shorter than /8
+	// is not a tunnel subnet, and a /31 or /32 has no host address to give a
+	// client.
+	minPoolBits = 8
+	maxPoolBits = 30
+)
+
 // serverAuth holds the server's allow-list and the addresses it has handed out.
 // Assignments are kept for the lifetime of the process, so a client that
 // reconnects with the same secret keeps its address.
@@ -77,6 +98,7 @@ type serverAuth struct {
 	// existing secret means the device moved; the previous session is
 	// evicted so a single address is never held by two sessions at once.
 	secretToAddr map[string]netip.AddrPort
+	challengeKey [32]byte
 	network      netip.Prefix
 	serverIP     [4]byte
 	first        [4]byte
@@ -88,8 +110,18 @@ func newServerAuth(allowed []string, network netip.Prefix, serverIP [4]byte) (*s
 		return nil, fmt.Errorf("a valid IPv4 tunnel network is required")
 	}
 	network = network.Masked()
+	// The pool must hold a network address, a broadcast address, the server's own
+	// address, and at least one client. A /31 or /32 has no usable host address
+	// at all, which otherwise surfaces as a misleading "address pool exhausted"
+	// for every client that connects.
+	if bits := network.Bits(); bits < minPoolBits || bits > maxPoolBits {
+		return nil, fmt.Errorf("tunnel network %s must be between /%d and /%d so it can hold a server address and at least one client", network, minPoolBits, maxPoolBits)
+	}
 	if !network.Contains(netip.AddrFrom4(serverIP)) {
 		return nil, fmt.Errorf("server address %s is outside the tunnel network %s", netip.AddrFrom4(serverIP), network)
+	}
+	if first, last := subnetBounds(network); serverIP == first || serverIP == last {
+		return nil, fmt.Errorf("server address %s is the network or broadcast address of %s", netip.AddrFrom4(serverIP), network)
 	}
 	a := &serverAuth{
 		allowed:      make(map[string]struct{}, len(allowed)),
@@ -98,6 +130,9 @@ func newServerAuth(allowed []string, network netip.Prefix, serverIP [4]byte) (*s
 		secretToAddr: make(map[string]netip.AddrPort),
 		network:      network,
 		serverIP:     serverIP,
+	}
+	if _, err := rand.Read(a.challengeKey[:]); err != nil {
+		return nil, fmt.Errorf("generating challenge key: %v", err)
 	}
 	for _, secret := range allowed {
 		if secret == "" {
@@ -222,28 +257,137 @@ func subnetBounds(p netip.Prefix) (first, last [4]byte) {
 	return first, last
 }
 
-// parseAuthMessage extracts the secret from "auth|<secret>".
-func parseAuthMessage(payload []byte) (secret string, ok bool) {
+// newAuthNonce returns a random hex-encoded nonce for one auth exchange.
+func newAuthNonce() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand: %v", err))
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// challengeToken mints a stateless proof-of-receipt token bound to secret, addr,
+// and an expiration timestamp.
+func (a *serverAuth) challengeToken(secret string, addr netip.AddrPort, now time.Time) string {
+	exp := now.Add(challengeTTL).Unix()
+	mac := a.challengeMAC(secret, addr, exp)
+	return strconv.FormatInt(exp, 16) + "-" + hex.EncodeToString(mac)
+}
+
+// verifyChallenge reports whether token is an unexpired proof-of-receipt token
+// issued for secret and addr.
+func (a *serverAuth) verifyChallenge(secret string, addr netip.AddrPort, token string, now time.Time) bool {
+	expStr, macHex, ok := strings.Cut(token, "-")
+	if !ok {
+		return false
+	}
+	exp, err := strconv.ParseInt(expStr, 16, 64)
+	if err != nil {
+		return false
+	}
+	nowSec := now.Unix()
+	if nowSec > exp || exp > nowSec+int64(challengeTTL/time.Second)+1 {
+		return false
+	}
+	got, err := hex.DecodeString(macHex)
+	if err != nil {
+		return false
+	}
+	return hmac.Equal(got, a.challengeMAC(secret, addr, exp))
+}
+
+func (a *serverAuth) challengeMAC(secret string, addr netip.AddrPort, exp int64) []byte {
+	m := hmac.New(sha256.New, a.challengeKey[:])
+	m.Write([]byte("challenge|"))
+	m.Write([]byte(secret))
+	m.Write([]byte{'|'})
+	m.Write([]byte(addr.String()))
+	m.Write([]byte{'|'})
+	var buf [20]byte
+	m.Write(strconv.AppendInt(buf[:0], exp, 10))
+	return m.Sum(nil)
+}
+
+// parseAuthMessage extracts the secret, client nonce, and optional challenge
+// token from "auth|<secret>|<nonce>" or "auth|<secret>|<nonce>|<token>".
+func parseAuthMessage(payload []byte) (secret, nonce, token string, ok bool) {
 	if !hasPrefix(payload, authPrefix) {
-		return "", false
+		return "", "", "", false
 	}
-	secret = string(payload[len(authPrefix):])
-	return secret, secret != ""
+	parts := strings.Split(string(payload[len(authPrefix):]), "|")
+	switch len(parts) {
+	case 2:
+		if parts[0] == "" || parts[1] == "" {
+			return "", "", "", false
+		}
+		return parts[0], parts[1], "", true
+	case 3:
+		if parts[0] == "" || parts[1] == "" || parts[2] == "" {
+			return "", "", "", false
+		}
+		return parts[0], parts[1], parts[2], true
+	default:
+		return "", "", "", false
+	}
 }
 
-// parseAssignMessage extracts the address prefix from "assign|<address>/<prefix>".
-func parseAssignMessage(payload []byte) (netip.Prefix, bool) {
+// parseChallengeMessage extracts the nonce and token from
+// "challenge|<nonce>|<token>".
+func parseChallengeMessage(payload []byte) (nonce, token string, ok bool) {
+	if !hasPrefix(payload, challengePrefix) {
+		return "", "", false
+	}
+	nonce, token, ok = strings.Cut(string(payload[len(challengePrefix):]), "|")
+	if !ok || nonce == "" || token == "" || strings.ContainsRune(token, '|') {
+		return "", "", false
+	}
+	return nonce, token, true
+}
+
+// parseAssignMessage extracts the nonce and address prefix from
+// "assign|<nonce>|<address>/<prefix>".
+//
+// The prefix is validated rather than trusted: a buggy or compromised server
+// could otherwise hand the client a /0, a broadcast/network address, or a
+// non-unicast address, which "ip addr replace" would apply to the tunnel device.
+func parseAssignMessage(payload []byte) (string, netip.Prefix, bool) {
 	if !hasPrefix(payload, assignPrefix) {
-		return netip.Prefix{}, false
+		return "", netip.Prefix{}, false
 	}
-	p, err := netip.ParsePrefix(string(payload[len(assignPrefix):]))
+	nonce, rest, ok := strings.Cut(string(payload[len(assignPrefix):]), "|")
+	if !ok || nonce == "" {
+		return "", netip.Prefix{}, false
+	}
+	p, err := netip.ParsePrefix(rest)
 	if err != nil || !p.Addr().Is4() {
-		return netip.Prefix{}, false
+		return "", netip.Prefix{}, false
 	}
-	return p, true
+	if bits := p.Bits(); bits < minPoolBits || bits > maxPoolBits {
+		return "", netip.Prefix{}, false
+	}
+	addr := p.Addr()
+	if addr.IsLoopback() || addr.IsMulticast() {
+		return "", netip.Prefix{}, false
+	}
+	ip4 := addr.As4()
+	if ip4[0] == 0 {
+		return "", netip.Prefix{}, false
+	}
+	first, last := subnetBounds(p)
+	if ip4 == first || ip4 == last {
+		return "", netip.Prefix{}, false
+	}
+	return nonce, p, true
 }
 
-// parseDenyMessage extracts the reason from "deny|<reason>".
-func parseDenyMessage(payload []byte) string {
-	return string(payload[len(denyPrefix):])
+// parseDenyMessage extracts the nonce and reason from "deny|<nonce>|<reason>".
+func parseDenyMessage(payload []byte) (nonce, reason string, ok bool) {
+	if !hasPrefix(payload, denyPrefix) {
+		return "", "", false
+	}
+	nonce, reason, ok = strings.Cut(string(payload[len(denyPrefix):]), "|")
+	if !ok || nonce == "" {
+		return "", "", false
+	}
+	return nonce, reason, true
 }

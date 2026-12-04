@@ -152,3 +152,43 @@ func TestReceiverSplitArenaPersistsAcrossBatch(t *testing.T) {
 		}
 	}
 }
+
+func TestReceiverPacketsAreAllocationFree(t *testing.T) {
+	const seg = 1420
+	r := &udpBatchReceiver{
+		headroom: virtioNetHdrLen,
+		arena:    make([]byte, 0, maxDatagramSize),
+		raw:      make([][]byte, maxUDPRecvBatch),
+		split:    make([][]byte, 0, maxUDPRecvBatch),
+	}
+
+	raw := make([]byte, virtioNetHdrLen+seg)
+	r.raw[0] = raw
+	singleMsgs := []ipv4.Message{{
+		Buffers: [][]byte{raw[virtioNetHdrLen:]},
+		N:       seg,
+	}}
+	if allocs := testing.AllocsPerRun(100, func() {
+		bufs := r.packets(singleMsgs, 0)
+		if len(bufs) != 1 {
+			t.Fatalf("got %d buffers, want 1", len(bufs))
+		}
+	}); allocs != 0 {
+		t.Fatalf("packets(single) allocates %v times per call, want 0", allocs)
+	}
+
+	groMsg, groBacking := buildGROMessage(seg, 4, virtioNetHdrLen)
+	r.raw[1] = groBacking[0]
+	groMsgs := []ipv4.Message{singleMsgs[0], groMsg}
+	r.packets(groMsgs, 1)
+	r.resetArena()
+	if allocs := testing.AllocsPerRun(100, func() {
+		r.resetArena()
+		bufs := r.packets(groMsgs, 1)
+		if len(bufs) != 4 {
+			t.Fatalf("got %d buffers, want 4", len(bufs))
+		}
+	}); allocs != 0 {
+		t.Fatalf("packets(gro) allocates %v times per call, want 0", allocs)
+	}
+}

@@ -43,10 +43,11 @@ type udpPacket struct {
 type udpBatchSender struct {
 	conn *ipv4.PacketConn
 
-	// msgs and counts are reused across calls so a steady stream does not
+	// msgs, bufs, and counts are reused across calls so a steady stream does not
 	// allocate. counts[i] is how many packets msgs[i] carries, which lets a
 	// partially accepted batch be retried exactly.
 	msgs   []ipv4.Message
+	bufs   [][1][]byte
 	counts []int
 
 	gso        *gsoCoalescer
@@ -54,13 +55,35 @@ type udpBatchSender struct {
 }
 
 func newUDPBatchSender(conn *net.UDPConn, gso bool) *udpBatchSender {
-	return &udpBatchSender{
+	s := &udpBatchSender{
 		conn:       ipv4.NewPacketConn(conn),
 		msgs:       make([]ipv4.Message, 0, maxUDPSendBatch),
+		bufs:       make([][1][]byte, maxUDPSendBatch),
 		counts:     make([]int, 0, maxUDPSendBatch),
-		gso:        newGSOCoalescer(),
 		gsoEnabled: gso,
 	}
+	if gso {
+		s.gso = newGSOCoalescer()
+	}
+	return s
+}
+
+func (s *udpBatchSender) ensureBufs(n int) {
+	if cap(s.bufs) < n {
+		s.bufs = make([][1][]byte, n)
+	} else if len(s.bufs) < n {
+		s.bufs = s.bufs[:n]
+	}
+}
+
+func (s *udpBatchSender) appendMsg(data []byte, addr *net.UDPAddr, oob []byte) {
+	idx := len(s.msgs)
+	s.bufs[idx][0] = data
+	s.msgs = append(s.msgs, ipv4.Message{
+		Buffers: s.bufs[idx][:],
+		Addr:    addr,
+		OOB:     oob,
+	})
 }
 
 // WriteBatch sends packets and returns how many the kernel accepted, so the
@@ -119,11 +142,9 @@ func (s *udpBatchSender) writeUnbatched(packets []udpPacket, start int) (int, er
 		}
 
 		s.msgs = s.msgs[:0]
+		s.ensureBufs(end - sent)
 		for _, p := range packets[sent:end] {
-			s.msgs = append(s.msgs, ipv4.Message{
-				Buffers: [][]byte{p.data},
-				Addr:    p.addr,
-			})
+			s.appendMsg(p.data, p.addr, nil)
 		}
 
 		n, err := s.conn.WriteBatch(s.msgs, 0)
@@ -147,13 +168,11 @@ func (s *udpBatchSender) writeUnbatched(packets []udpPacket, start int) (int, er
 func (s *udpBatchSender) coalesce(packets []udpPacket) ([]ipv4.Message, []int) {
 	s.msgs = s.msgs[:0]
 	s.counts = s.counts[:0]
+	s.ensureBufs(len(packets))
 
 	if !s.gsoEnabled {
 		for _, p := range packets {
-			s.msgs = append(s.msgs, ipv4.Message{
-				Buffers: [][]byte{p.data},
-				Addr:    p.addr,
-			})
+			s.appendMsg(p.data, p.addr, nil)
 			s.counts = append(s.counts, 1)
 		}
 		return s.msgs, s.counts
@@ -166,10 +185,7 @@ func (s *udpBatchSender) coalesce(packets []udpPacket) ([]ipv4.Message, []int) {
 		seg := len(first.data)
 
 		if seg == 0 || seg > maxGSOBatchBytes {
-			s.msgs = append(s.msgs, ipv4.Message{
-				Buffers: [][]byte{first.data},
-				Addr:    first.addr,
-			})
+			s.appendMsg(first.data, first.addr, nil)
 			s.counts = append(s.counts, 1)
 			i++
 			continue
@@ -190,21 +206,14 @@ func (s *udpBatchSender) coalesce(packets []udpPacket) ([]ipv4.Message, []int) {
 		}
 
 		if j-i < 2 {
-			s.msgs = append(s.msgs, ipv4.Message{
-				Buffers: [][]byte{first.data},
-				Addr:    first.addr,
-			})
+			s.appendMsg(first.data, first.addr, nil)
 			s.counts = append(s.counts, 1)
 			i++
 			continue
 		}
 
 		data, control := s.gso.pack(packets[i:j], seg)
-		s.msgs = append(s.msgs, ipv4.Message{
-			Buffers: [][]byte{data},
-			Addr:    first.addr,
-			OOB:     control,
-		})
+		s.appendMsg(data, first.addr, control)
 		s.counts = append(s.counts, j-i)
 		i = j
 	}
@@ -229,6 +238,9 @@ type udpBatchReceiver struct {
 	arena []byte
 	// split holds the resulting per-packet views, headroom included.
 	split [][]byte
+	// single holds the single-element view returned for uncoalesced datagrams
+	// without allocating a [][]byte per packet.
+	single [1][]byte
 }
 
 func newUDPBatchReceiver(conn *net.UDPConn, gro bool, headroom int) *udpBatchReceiver {
@@ -237,9 +249,11 @@ func newUDPBatchReceiver(conn *net.UDPConn, gro bool, headroom int) *udpBatchRec
 		headroom: headroom,
 		msgs:     make([]ipv4.Message, maxUDPRecvBatch),
 		raw:      make([][]byte, maxUDPRecvBatch),
+	}
+	if gro {
 		// A single datagram can hold at most 64 KiB, and splitting it yields at
 		// most 64 KiB of packets plus per-packet headroom.
-		arena: make([]byte, 0, maxDatagramSize+maxUDPRecvBatch*(headroom+maxGROSpare)),
+		r.arena = make([]byte, 0, maxDatagramSize+maxUDPRecvBatch*(headroom+maxGROSpare))
 	}
 	for i := range r.raw {
 		r.raw[i] = make([]byte, headroom+maxDatagramSize)
@@ -287,7 +301,8 @@ func (r *udpBatchReceiver) packets(msgs []ipv4.Message, i int) [][]byte {
 	n := msg.N
 	gso := gsoSizeFromOOB(msg.OOB[:msg.NN])
 	if gso <= 0 || n <= gso {
-		return [][]byte{r.raw[i][:r.headroom+n]}
+		r.single[0] = r.raw[i][:r.headroom+n]
+		return r.single[:]
 	}
 
 	payload := msg.Buffers[0][:n]

@@ -325,9 +325,8 @@ func TestLocalAddrPrefix(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tun := &tunnel{
 				tunLocalAddr: tt.addr,
-				tunNetwork:   netip.MustParsePrefix(tt.network),
 			}
-			if got := tun.localAddrPrefix(); got != tt.want {
+			if got := tun.localAddrPrefix(netip.MustParsePrefix(tt.network)); got != tt.want {
 				t.Fatalf("localAddrPrefix() = %q, want %q", got, tt.want)
 			}
 		})
@@ -338,18 +337,25 @@ func TestParseAuthMessage(t *testing.T) {
 	for _, tt := range []struct {
 		in     string
 		secret string
+		nonce  string
+		token  string
 		ok     bool
 	}{
-		{"auth|alice", "alice", true},
-		{"auth|a b c", "a b c", true},
-		{"auth|", "", false},
-		{"auth", "", false},
-		{"", "", false},
-		{"ping|10.0.0.2", "", false},
+		{"auth|alice|n1", "alice", "n1", "", true},
+		{"auth|a b c|n1|tok", "a b c", "n1", "tok", true},
+		{"auth|alice", "", "", "", false},
+		{"auth|alice|", "", "", "", false},
+		{"auth|alice|n1|", "", "", "", false},
+		{"auth|alice|n1|tok|extra", "", "", "", false},
+		{"auth|", "", "", "", false},
+		{"auth", "", "", "", false},
+		{"", "", "", "", false},
+		{"ping|10.0.0.2", "", "", "", false},
 	} {
-		secret, ok := parseAuthMessage([]byte(tt.in))
-		if secret != tt.secret || ok != tt.ok {
-			t.Errorf("parseAuthMessage(%q) = (%q, %v), want (%q, %v)", tt.in, secret, ok, tt.secret, tt.ok)
+		secret, nonce, token, ok := parseAuthMessage([]byte(tt.in))
+		if secret != tt.secret || nonce != tt.nonce || token != tt.token || ok != tt.ok {
+			t.Errorf("parseAuthMessage(%q) = (%q, %q, %q, %v), want (%q, %q, %q, %v)",
+				tt.in, secret, nonce, token, ok, tt.secret, tt.nonce, tt.token, tt.ok)
 		}
 	}
 }

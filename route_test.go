@@ -16,7 +16,7 @@ func TestParseDefaultRoute(t *testing.T) {
 		{
 			name: "via and dev",
 			in:   "default via 192.168.1.1 dev eth0 proto dhcp metric 100\n",
-			want: defaultRoute{gateway: "192.168.1.1", device: "eth0"},
+			want: defaultRoute{gateway: "192.168.1.1", device: "eth0", metric: 100},
 		},
 		{
 			name: "point to point uplink without gateway",
@@ -27,6 +27,23 @@ func TestParseDefaultRoute(t *testing.T) {
 			name: "skips unrelated lines",
 			in:   "10.0.0.0/24 dev tun0 scope link\ndefault via 10.1.2.3 dev wlan0\n",
 			want: defaultRoute{gateway: "10.1.2.3", device: "wlan0"},
+		},
+		{
+			// The kernel routes over the lowest metric, so the multi-WAN case
+			// must not pin the server to whichever route was printed first.
+			name: "picks the lowest metric among several defaults",
+			in:   "default via 192.168.1.1 dev eth0 metric 600\ndefault via 10.1.2.3 dev wwan0 metric 100\n",
+			want: defaultRoute{gateway: "10.1.2.3", device: "wwan0", metric: 100},
+		},
+		{
+			name: "a route without a metric outranks a metric",
+			in:   "default via 192.168.1.1 dev eth0 metric 100\ndefault via 10.1.2.3 dev wwan0\n",
+			want: defaultRoute{gateway: "10.1.2.3", device: "wwan0"},
+		},
+		{
+			name: "equal metrics keep the first",
+			in:   "default via 192.168.1.1 dev eth0 metric 100\ndefault via 10.1.2.3 dev wwan0 metric 100\n",
+			want: defaultRoute{gateway: "192.168.1.1", device: "eth0", metric: 100},
 		},
 		{
 			name:    "no default route",

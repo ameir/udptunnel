@@ -61,6 +61,7 @@ import (
 	"path"
 	"runtime/debug"
 	"runtime/pprof"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -128,9 +129,9 @@ type TunnelConfig struct {
 	NetworkAddress string
 
 	// HeartbeatInterval is the interval in seconds at which the tunnel client
-	// re-authenticates and keeps its NAT state open. The server also expires a
-	// client that has not been heard from for a while, so this must be shorter
-	// than that timeout.
+	// re-authenticates and keeps its NAT state open. The server expires a client
+	// it has not heard from within 90 seconds, so this must stay below that; the
+	// largest accepted value is 60.
 	//
 	// This field only applies to the client.
 	// The default value is 30.
@@ -155,7 +156,10 @@ type TunnelConfig struct {
 
 	// MTU is the MTU of the tunnel device. The default is 1420, which is safe
 	// across tunnels and PPPoE. On a path with a 1500-byte MTU, 1472 is the
-	// maximum that avoids outer fragmentation (1500 - 20 IP - 8 UDP).
+	// maximum that avoids outer fragmentation (1500 - 20 IP - 8 UDP); a larger
+	// value is accepted with a warning. The hard limit is 65507, the largest IP
+	// packet that fits in one UDP datagram, because a larger packet can never be
+	// sent and would stall the tunnel.
 	//
 	// This field is optional.
 	MTU int
@@ -197,8 +201,12 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		config.HeartbeatInterval = new(uint)
 		*config.HeartbeatInterval = 30
 	}
+	beatInterval, err := heartbeatInterval(config.HeartbeatInterval)
+	if err != nil {
+		logger.Fatalf("%v", err)
+	}
 	// A blank host means ListenPacket binds locally as a server; any host means
-	// the client periodically resolves and sends traffic to that endpoint.
+	// the client resolves that endpoint once at startup and sends traffic to it.
 	host, _, err := net.SplitHostPort(config.NetworkAddress)
 	if err != nil {
 		logger.Fatalf("invalid network address: %v", err)
@@ -218,7 +226,16 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		if config.Secret == "" {
 			logger.Fatal("required Secret field must be specified in client mode")
 		}
+		if strings.ContainsRune(config.Secret, '|') {
+			logger.Fatalf("Secret must not contain %q", '|')
+		}
 		// An empty TunnelAddress means the client asks the server to assign one.
+	}
+	if config.MTU > maxTunnelMTU {
+		logger.Fatalf("MTU %d is larger than %d, the largest IP packet that fits in one UDP datagram", config.MTU, maxTunnelMTU)
+	}
+	if config.MTU > maxFragmentationFreeMTU {
+		logger.Printf("warning: MTU %d exceeds %d, so outer datagrams are fragmented on a 1500-byte path", config.MTU, maxFragmentationFreeMTU)
 	}
 
 	// Print the configuration.
@@ -265,8 +282,13 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		closer = f.Close
 	}
 
-	if config.TunnelAddress != "" && net.ParseIP(config.TunnelAddress).To4() == nil {
-		logger.Fatalf("private tunnel address must be valid IPv4 address")
+	// TunnelAddress is only meaningful in server mode. A client is given its
+	// address by the server, so a stale or malformed value left in a client
+	// config must not abort startup for a field that has no effect.
+	if serverMode {
+		if ip, err := netip.ParseAddr(config.TunnelAddress); err != nil || !ip.Is4() {
+			logger.Fatalf("private tunnel address must be valid IPv4 address")
+		}
 	}
 	if !serverMode && config.TunnelAddress != "" {
 		// The server owns the address pool, so a client cannot choose its own
@@ -281,7 +303,7 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		tunDevName:        config.TunnelDevice,
 		tunMTU:            config.MTU,
 		netAddr:           config.NetworkAddress,
-		beatInterval:      time.Second * time.Duration(*config.HeartbeatInterval),
+		beatInterval:      beatInterval,
 		disableGsoGro:     config.DisableGsoGro,
 		secret:            config.Secret,
 		noServerRoute:     config.NoServerRoute,
@@ -306,6 +328,29 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		tunn.auth = auth
 	}
 	return tunn, logger, closer
+}
+
+// defaultHeartbeatInterval is the client heartbeat when the config omits one.
+const defaultHeartbeatInterval = 30 * time.Second
+
+// maxHeartbeatSeconds bounds HeartbeatInterval. The server expires a client it
+// has not heard from within serverClientStaleTimeout (90s), so a longer
+// heartbeat would evict a client that is still alive. Bounding it also keeps
+// the seconds-to-Duration conversion far from overflow: a value such as
+// 10000000000 wraps time.Duration negative, which makes the retry timer fire
+// immediately and turns the client into a tight auth loop.
+const maxHeartbeatSeconds = 60
+
+// heartbeatInterval converts the configured seconds into a Duration, applying
+// the default and rejecting values the server would treat as a dead client.
+func heartbeatInterval(configured *uint) (time.Duration, error) {
+	if configured == nil || *configured == 0 {
+		return defaultHeartbeatInterval, nil
+	}
+	if *configured > maxHeartbeatSeconds {
+		return 0, fmt.Errorf("HeartbeatInterval must be at most %d seconds, since the server expires a client after %v", maxHeartbeatSeconds, serverClientStaleTimeout)
+	}
+	return time.Second * time.Duration(*configured), nil
 }
 
 func buildInfo() (buildVersion, buildRevision string) {

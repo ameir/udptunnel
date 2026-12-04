@@ -50,7 +50,13 @@ func newProtocolFilter() *protocolFilter {
 }
 
 func (pf *protocolFilter) Filter(b []byte) (drop bool) {
-	// This logic assumes malformed IP packets are rejected by the Linux kernel.
+	// A datagram shorter than an IPv4 header cannot be attributed to a source
+	// address or forwarded, so it is dropped here rather than written to the
+	// device. The kernel would reject it too, but the length is already known and
+	// the check must not depend on which side of the tunnel the packet arrived.
+	if len(b) < ipv4HeaderLen {
+		return true
+	}
 	ip := ipPacket(b)
 	if ip.Version() != 4 {
 		return true // No support for tunneling IPv6

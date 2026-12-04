@@ -61,7 +61,9 @@ Create a client configuration file:
 The host `server.example.com` is assumed to resolve to some address where the
 client can reach the server. It may be given as a hostname or as an IPv4
 literal; a literal needs no name lookup. The address is resolved once at startup
-and is not re-resolved, so it must be stable for as long as the client runs.
+and is not re-resolved, so it must be stable for as long as the client runs. A
+hostname that resolves to several addresses uses the first one, and a reply from
+any other address is dropped, so point the client at a single stable endpoint.
 
 The client authenticates by presenting its `Secret`, and the server replies
 with an address from the pool, which the client applies to its tunnel device. A
@@ -72,6 +74,8 @@ Assignments are stable: the server remembers which address belongs to which
 secret for as long as it runs, so a client that reconnects (or whose public
 UDP address changes) keeps the same tunnel address. Assignments are not
 persisted, so restarting the server re-allocates from the beginning of the pool.
+A running client adopts a changed assignment when its next heartbeat is
+answered, so a server restart does not require restarting the clients.
 
 A secret identifies one device, because a tunnel address can only route to
 one peer. Give each device its own entry in `AllowedClients` rather than sharing
@@ -85,6 +89,10 @@ The server enforces the binding between a client's public UDP address, its
 secret, and its assigned tunnel address. Inbound packets are accepted only
 when the packet's source address matches the address assigned to the session
 they arrived on, so a client cannot send traffic as another client's address.
+
+Because a secret is the only credential, anyone who learns one can authenticate
+as that client and redirect its traffic. Secrets are not a substitute for
+authenticating the tunnel; see the note on cleartext secrets below.
 
 Start the daemon on both the client and server (assuming `$GOPATH/bin` is in your `$PATH`):
 
@@ -149,11 +157,20 @@ root@client.example.com $ ip route show 203.0.113.5/32
 ```
 
 This is automatic, using the address `server.example.com` resolves to and the
-gateway and interface of the default route. It is skipped if the default route
-already points at the tunnel device. Set `NoServerRoute` in the client
-configuration to disable it and manage the host route yourself.
+gateway and interface of the default route. When several default routes exist,
+the one with the lowest metric is used, which is the one the kernel routes over.
+It is skipped if the default route already points at the tunnel device. Set
+`NoServerRoute` in the client configuration to disable it and manage the host
+route yourself.
 
-To undo the change and return to the original default route:
+The host route is removed when the client shuts down, so it does not outlive the
+process. If the client is killed with `SIGKILL`, remove it by hand:
+
+```
+root@client.example.com $ ip route del 203.0.113.5/32
+```
+
+To undo the default route change and return to the original one:
 
 ```
 root@client.example.com $ ip route replace default via 192.168.1.1 dev eth0
@@ -167,9 +184,12 @@ The configuration file is JSON. Supported fields are:
 * `TunnelDevice`: Optional TUN device name. The kernel chooses a name when
   omitted.
 * `TunnelAddress`: The private IPv4 address of the server's tunnel device.
-  Required in server mode, ignored in client mode.
+  Required in server mode, ignored in client mode. It must be a host address
+  inside `TunnelNetwork`, not the network or broadcast address.
 * `TunnelNetwork`: The IPv4 subnet (CIDR) the server allocates client addresses
-  from, such as `"10.0.0.0/24"`. The server address must be inside it. Required
+  from, such as `"10.0.0.0/24"`. The server address must be inside it, and the
+  prefix must be between `/8` and `/30` so there is room for the network
+  address, the broadcast address, the server, and at least one client. Required
   in server mode, ignored in client mode.
 * `AllowedClients`: The secrets a client may present. Required in server mode,
   ignored in client mode.
@@ -182,9 +202,19 @@ The configuration file is JSON. Supported fields are:
 * `NetworkAddress`: Required UDP address. Use `":PORT"` for server mode and
   `"HOST:PORT"` for client mode.
 * `HeartbeatInterval`: Optional client heartbeat interval in seconds. The
-  default is `30`.
+  default is `30`. It must be at most `60`, because the server expires a client
+  it has not heard from within 90 seconds.
+* `MTU`: Optional TUN device MTU. The default is `1420`. Values above `1472`
+  are accepted with a warning because they fragment on a 1500-byte path, and
+  values above `65507` are refused because such a packet cannot fit in one UDP
+  datagram.
 * `DisableGsoGro`: Optional boolean. Leave it as `false` unless you need to
-  disable TUN GSO/GRO offload for kernel or environment compatibility.
+  disable GSO/GRO offload on the **outer UDP socket** for kernel or environment
+  compatibility. The TUN device's own offload path is always enabled.
+* `CPUProfile`, `CPUProfileSeconds`: Optional diagnostics. `CPUProfile` is a
+  path to write a pprof CPU profile to, and `CPUProfileSeconds` stops the
+  profile automatically after that many seconds so it is flushed even if the
+  process is killed. Leave both unset in normal operation.
 
 Secrets are sent in cleartext over the same unencrypted UDP channel as
 tunnel traffic, so they identify clients to the server but do not protect
@@ -193,4 +223,5 @@ per-client addressing, not to secure the tunnel; keep using a secure protocol
 such as SSH on top.
 
 Only IPv4 tunnel traffic is forwarded. TCP, UDP, and ICMP packets are allowed;
-other protocols and IPv6 packets are dropped.
+other protocols and IPv6 packets are dropped, and so is any datagram too short
+to contain a complete IPv4 header.

@@ -1,0 +1,537 @@
+// Copyright 2017, The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE.md file.
+
+package main
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestProtocolFilterDropsTruncatedPackets(t *testing.T) {
+	pf := newProtocolFilter()
+
+	// A datagram whose version nibble is 4 but which is shorter than an IPv4
+	// header cannot be attributed to a source address. The client branch used to
+	// accept 10-19 byte packets into the TUN device while the server branch
+	// dropped them; both must drop them.
+	for _, n := range []int{1, 4, 10, 19} {
+		pkt := make([]byte, n)
+		pkt[0] = 0x45
+		if n > 9 {
+			pkt[9] = tcp
+		}
+		if !pf.Filter(pkt) {
+			t.Errorf("Filter(%d-byte IPv4 packet) = false, want drop", n)
+		}
+	}
+
+	// A complete header still passes, so the length check is not over-broad.
+	if pf.Filter(ipv4UDP([4]byte{10, 0, 0, 2}, [4]byte{10, 0, 0, 1})) {
+		t.Error("Filter(complete packet) = true, want accept")
+	}
+}
+
+func TestAcceptInboundClientDropsTruncatedPacket(t *testing.T) {
+	server := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 8000}
+	tun := &tunnel{log: discardLogger{}}
+	tun.setServerAddr(server)
+
+	// 12 bytes: long enough for the version and protocol bytes, too short for a
+	// source address.
+	short := make([]byte, 12)
+	short[0] = 0x45
+	short[9] = udp
+	if tun.acceptInbound(short, server, newProtocolFilter()) {
+		t.Fatal("truncated packet was written to the tunnel device in client mode")
+	}
+}
+
+func TestAcceptInboundClientRejectsOtherSources(t *testing.T) {
+	server := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 8000}
+	tun := &tunnel{log: discardLogger{}}
+	tun.setServerAddr(server)
+
+	pkt := ipv4UDP([4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2})
+	if !tun.acceptInbound(pkt, server, newProtocolFilter()) {
+		t.Fatal("packet from the configured server was dropped")
+	}
+	// Same address, different port: still not the server.
+	other := &net.UDPAddr{IP: server.IP, Port: 8001}
+	if tun.acceptInbound(pkt, other, newProtocolFilter()) {
+		t.Fatal("packet from a different source port was accepted")
+	}
+	if got := tun.drops.notServer.Load(); got != 1 {
+		t.Fatalf("notServer counter = %d, want 1", got)
+	}
+}
+
+func TestEvictSessionRespectsOwnership(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice", "bob")
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
+
+	// Bob takes over a public address that alice was using.
+	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+	tun.registerAuthenticatedClient("bob", "10.0.0.3", addr)
+
+	// A stale binding for alice must not evict the session bob now owns.
+	tun.evictSession(addr.AddrPort(), "alice")
+	if _, ok := tun.activeClients[addr.AddrPort()]; !ok {
+		t.Fatal("evictSession removed a session owned by a different secret")
+	}
+
+	// The owner can still evict it.
+	tun.evictSession(addr.AddrPort(), "bob")
+	if _, ok := tun.activeClients[addr.AddrPort()]; ok {
+		t.Fatal("evictSession did not remove the owning session")
+	}
+}
+
+func TestCleanupStaleClientsReleasesBindingAndRoute(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice")
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
+	tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+
+	// Age the session past the timeout.
+	tun.activeClients[addr.AddrPort()].mu.Lock()
+	tun.activeClients[addr.AddrPort()].lastActive = time.Now().Add(-time.Hour)
+	tun.activeClients[addr.AddrPort()].mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tun.cleanupStaleClients(ctx, 10*time.Millisecond)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tun.activeClientsMu.RLock()
+		n := len(tun.activeClients)
+		tun.activeClientsMu.RUnlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatal("stale session was not removed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if _, ok := tun.tunnelIPtoClient.Load(ip4KeyFromString("10.0.0.2")); ok {
+		t.Fatal("route to the stale client's tunnel IP survived cleanup")
+	}
+	// The binding must be gone, so the client's next auth is a fresh connection
+	// rather than a move from a session that no longer exists.
+	tun.auth.mu.Lock()
+	_, bound := tun.auth.secretToAddr["alice"]
+	tun.auth.mu.Unlock()
+	if bound {
+		t.Fatal("auth binding survived stale cleanup")
+	}
+}
+
+// TestRegistrationAndCleanupKeepBindingConsistent drives heartbeats against the
+// stale-cleanup goroutine. The invariant is that a session visible in
+// activeClients always has an auth binding pointing at it: a session with no
+// binding cannot evict its own old address on a later move, and a binding with
+// no session makes the next auth look like a move from nowhere.
+func TestRegistrationAndCleanupKeepBindingConsistent(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice", "bob")
+	addrs := []*net.UDPAddr{
+		{IP: net.IPv4(192, 0, 2, 10), Port: 10000},
+		{IP: net.IPv4(192, 0, 2, 20), Port: 20000},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tun.cleanupStaleClients(ctx, time.Millisecond)
+	}()
+
+	for i := 0; i < 500; i++ {
+		tun.registerAuthenticatedClient("alice", "10.0.0.2", addrs[i%2])
+		tun.registerAuthenticatedClient("bob", "10.0.0.3", addrs[(i+1)%2])
+	}
+	cancel()
+	wg.Wait()
+	assertBindingsMatchSessions(t, tun)
+}
+
+func TestTakeoverOfStaleAddressAgainstCleanupKeepsBindingAndSession(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice", "bob")
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tun.cleanupStaleClients(ctx, time.Millisecond)
+	}()
+
+	for i := 0; i < 500; i++ {
+		secret, tunIP := "alice", "10.0.0.2"
+		if i%2 == 1 {
+			secret, tunIP = "bob", "10.0.0.3"
+		}
+		// Force the existing session (if any) to appear stale so cleanup runs
+		// against concurrent takeovers of the same public address.
+		tun.activeClientsMu.RLock()
+		if s, ok := tun.activeClients[addr.AddrPort()]; ok {
+			s.mu.Lock()
+			s.lastActive = time.Now().Add(-time.Hour)
+			s.mu.Unlock()
+		}
+		tun.activeClientsMu.RUnlock()
+
+		tun.registerAuthenticatedClient(secret, tunIP, addr)
+	}
+	cancel()
+	wg.Wait()
+	assertBindingsMatchSessions(t, tun)
+}
+
+func assertBindingsMatchSessions(t *testing.T, tun *tunnel) {
+	t.Helper()
+	tun.activeClientsMu.RLock()
+	defer tun.activeClientsMu.RUnlock()
+	tun.auth.mu.Lock()
+	defer tun.auth.mu.Unlock()
+	for key, session := range tun.activeClients {
+		session.mu.Lock()
+		secret := session.secret
+		session.mu.Unlock()
+		if bound, ok := tun.auth.secretToAddr[secret]; !ok || bound != key {
+			t.Fatalf("session at %s (secret %q) has binding %v (present=%v), want %s", key, secret, bound, ok, key)
+		}
+	}
+	for secret, bound := range tun.auth.secretToAddr {
+		session, ok := tun.activeClients[bound]
+		if !ok {
+			t.Fatalf("binding for secret %q points to missing session %s", secret, bound)
+		}
+		session.mu.Lock()
+		gotSecret := session.secret
+		session.mu.Unlock()
+		if gotSecret != secret {
+			t.Fatalf("binding for secret %q points to session owned by %q", secret, gotSecret)
+		}
+	}
+}
+
+func TestServerAddrIsSetOnce(t *testing.T) {
+	tun := &tunnel{log: discardLogger{}}
+	if tun.loadServerUDPAddr() != nil {
+		t.Fatal("server address is set before startup")
+	}
+	addr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 8000}
+	tun.setServerAddr(addr)
+	if got := tun.loadServerUDPAddr(); got == nil || got.String() != addr.String() {
+		t.Fatalf("loadServerUDPAddr() = %v, want %v", got, addr)
+	}
+
+	// A server-mode tunnel has no single remote, so setting one is a no-op.
+	srv := &tunnel{server: true, log: discardLogger{}}
+	srv.setServerAddr(addr)
+	if srv.loadServerUDPAddr() != nil {
+		t.Fatal("server mode recorded a remote server address")
+	}
+}
+
+func TestFromServerIsAllocationFree(t *testing.T) {
+	server := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 8000}
+	tun := &tunnel{log: discardLogger{}}
+	tun.setServerAddr(server)
+	raddr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 8000}
+
+	// The check runs once per inbound datagram, so it must not allocate.
+	if allocs := testing.AllocsPerRun(100, func() { tun.fromServer(raddr) }); allocs != 0 {
+		t.Fatalf("fromServer allocates %v times per call, want 0", allocs)
+	}
+	if !tun.fromServer(raddr) {
+		t.Fatal("fromServer rejected the configured server")
+	}
+	if tun.fromServer(&net.UDPAddr{IP: net.IPv4(203, 0, 113, 6), Port: 8000}) {
+		t.Fatal("fromServer accepted a different address")
+	}
+}
+
+func TestMaxTunnelMTUFitsOneDatagram(t *testing.T) {
+	// A larger MTU produces packets that can never be sent, which stalls the
+	// tunnel in a permanent retry loop.
+	if maxTunnelMTU != maxGSOBatchBytes {
+		t.Fatalf("maxTunnelMTU = %d, want %d", maxTunnelMTU, maxGSOBatchBytes)
+	}
+	if maxFragmentationFreeMTU > maxTunnelMTU {
+		t.Fatalf("maxFragmentationFreeMTU = %d exceeds maxTunnelMTU = %d", maxFragmentationFreeMTU, maxTunnelMTU)
+	}
+	if defaultTunnelMTU > maxFragmentationFreeMTU {
+		t.Fatalf("defaultTunnelMTU = %d exceeds maxFragmentationFreeMTU = %d", defaultTunnelMTU, maxFragmentationFreeMTU)
+	}
+}
+
+func TestLogThrottleSuppressesRepeats(t *testing.T) {
+	var l logThrottle
+	const interval = time.Second
+	now := time.Now()
+
+	if !l.allow(now, interval) {
+		t.Fatal("first event was suppressed")
+	}
+	for i := 0; i < 5; i++ {
+		if l.allow(now.Add(time.Duration(i)*time.Millisecond), interval) {
+			t.Fatal("repeat inside the interval was logged")
+		}
+	}
+	if got := l.suppressed.Load(); got != 5 {
+		t.Fatalf("suppressed = %d, want 5", got)
+	}
+	if !l.allow(now.Add(2*time.Second), interval) {
+		t.Fatal("event after the interval was suppressed")
+	}
+	// A zero interval means no throttling at all.
+	if !l.allow(now, 0) {
+		t.Fatal("a zero interval suppressed an event")
+	}
+}
+
+func TestLogAuthEventThrottlesAuthenticatedChurn(t *testing.T) {
+	// A valid secret is enough to authenticate from any address, so the success
+	// path must not emit a line per request.
+	tun := newTestServerTunnel(t, "alice")
+	log := &countingLogger{}
+	tun.log = log
+
+	for i := 0; i < 20; i++ {
+		addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, byte(i+1)), Port: 10000}
+		tun.registerAuthenticatedClient("alice", "10.0.0.2", addr)
+	}
+	if n := log.count(); n > 2 {
+		t.Fatalf("logged %d lines for 20 authentications, want at most 2", n)
+	}
+	if got := tun.churn.suppressed.Load(); got == 0 {
+		t.Fatal("no events were suppressed, so nothing throttled the churn")
+	}
+}
+
+// countingLogger records how many lines were logged.
+type countingLogger struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (c *countingLogger) Fatalf(string, ...interface{}) { panic("unexpected Fatalf") }
+
+func (c *countingLogger) Printf(string, ...interface{}) {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+}
+
+func (c *countingLogger) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+
+func TestIP4KeyFromString(t *testing.T) {
+	if got := ip4KeyFromString("10.0.0.2"); got != [4]byte{10, 0, 0, 2} {
+		t.Fatalf("ip4KeyFromString = %v, want [10 0 0 2]", got)
+	}
+	if got := ip4KeyFromString("not-an-ip"); got != ([4]byte{}) {
+		t.Fatalf("ip4KeyFromString(invalid) = %v, want the zero key", got)
+	}
+}
+
+func TestSubnetBounds(t *testing.T) {
+	for _, tt := range []struct {
+		network string
+		first   string
+		last    string
+	}{
+		{network: "10.0.0.0/24", first: "10.0.0.0", last: "10.0.0.255"},
+		{network: "10.9.9.0/30", first: "10.9.9.0", last: "10.9.9.3"},
+		{network: "10.0.0.0/8", first: "10.0.0.0", last: "10.255.255.255"},
+	} {
+		first, last := subnetBounds(netip.MustParsePrefix(tt.network))
+		if netip.AddrFrom4(first) != netip.MustParseAddr(tt.first) {
+			t.Errorf("subnetBounds(%s) first = %v, want %s", tt.network, netip.AddrFrom4(first), tt.first)
+		}
+		if netip.AddrFrom4(last) != netip.MustParseAddr(tt.last) {
+			t.Errorf("subnetBounds(%s) last = %v, want %s", tt.network, netip.AddrFrom4(last), tt.last)
+		}
+	}
+}
+
+func TestChallengeTokenValidation(t *testing.T) {
+	tun := newTestServerTunnel(t, "alice")
+	addrA := netip.MustParseAddrPort("192.0.2.10:10000")
+	addrB := netip.MustParseAddrPort("192.0.2.20:20000")
+	now := time.Unix(1700000000, 0)
+
+	tok := tun.auth.challengeToken("alice", addrA, now)
+	if !tun.auth.verifyChallenge("alice", addrA, tok, now.Add(time.Second)) {
+		t.Fatal("valid challenge token was rejected")
+	}
+	if tun.auth.verifyChallenge("bob", addrA, tok, now) {
+		t.Fatal("challenge token accepted for wrong secret")
+	}
+	if tun.auth.verifyChallenge("alice", addrB, tok, now) {
+		t.Fatal("challenge token accepted for wrong peer address")
+	}
+	if tun.auth.verifyChallenge("alice", addrA, tok, now.Add(challengeTTL+2*time.Second)) {
+		t.Fatal("expired challenge token was accepted")
+	}
+	if tun.auth.verifyChallenge("alice", addrA, "bad-token", now) {
+		t.Fatal("malformed challenge token was accepted")
+	}
+}
+
+func TestHandleAuthRequestRequiresProofOfReceipt(t *testing.T) {
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP server: %v", err)
+	}
+	defer srvConn.Close()
+
+	peerA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP peerA: %v", err)
+	}
+	defer peerA.Close()
+
+	peerB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP peerB: %v", err)
+	}
+	defer peerB.Close()
+
+	tun := newTestServerTunnel(t, "alice")
+	tun.ctx = context.Background()
+	tun.replyTo = srvConn
+
+	readReply := func(c *net.UDPConn) []byte {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 512)
+		n, _, err := c.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("ReadFromUDP: %v", err)
+		}
+		return buf[:n]
+	}
+
+	addrA := peerA.LocalAddr().(*net.UDPAddr)
+	addrB := peerB.LocalAddr().(*net.UDPAddr)
+
+	// 1. Initial auth from addrA gets a challenge without creating a session.
+	tun.handleAuthRequest([]byte("auth|alice|n1"), addrA)
+	if len(tun.activeClients) != 0 {
+		t.Fatalf("session created before challenge verification")
+	}
+	nonce, tokenA, ok := parseChallengeMessage(readReply(peerA))
+	if !ok || nonce != "n1" {
+		t.Fatalf("unexpected challenge reply: nonce=%q ok=%v", nonce, ok)
+	}
+
+	// 2. Answering the challenge establishes addrA's session and assigns an IP.
+	tun.handleAuthRequest([]byte("auth|alice|n1|"+tokenA), addrA)
+	gotNonce, prefix, ok := parseAssignMessage(readReply(peerA))
+	if !ok || gotNonce != "n1" || prefix.String() != "10.0.0.2/24" {
+		t.Fatalf("unexpected assign reply: nonce=%q prefix=%v ok=%v", gotNonce, prefix, ok)
+	}
+
+	// 3. Steady-state heartbeat from addrA skips the challenge.
+	tun.handleAuthRequest([]byte("auth|alice|n2"), addrA)
+	gotNonce, prefix, ok = parseAssignMessage(readReply(peerA))
+	if !ok || gotNonce != "n2" || prefix.String() != "10.0.0.2/24" {
+		t.Fatalf("heartbeat required extra challenge or returned wrong assign: nonce=%q prefix=%v ok=%v", gotNonce, prefix, ok)
+	}
+
+	// 4. Unchallenged auth from addrB (spoofed takeover) must not evict addrA,
+	//    and replaying addrA's token from addrB must also be rejected.
+	tun.handleAuthRequest([]byte("auth|alice|n3"), addrB)
+	nonceB, tokenB, ok := parseChallengeMessage(readReply(peerB))
+	if !ok || nonceB != "n3" {
+		t.Fatalf("unexpected challenge for addrB: nonce=%q ok=%v", nonceB, ok)
+	}
+	tun.handleAuthRequest([]byte("auth|alice|n3|"+tokenA), addrB)
+	if _, _, ok := parseChallengeMessage(readReply(peerB)); !ok {
+		t.Fatal("replayed token from addrA was accepted for addrB")
+	}
+	if _, ok := tun.activeClients[addrA.AddrPort()]; !ok {
+		t.Fatal("addrA was evicted without addrB proving receipt")
+	}
+	if got := loadClientAddrForTunnelIP(t, tun, "10.0.0.2"); got.AddrPort() != addrA.AddrPort() {
+		t.Fatalf("tunnelIPtoClient redirected to %s before addrB proved receipt", got)
+	}
+
+	// 5. Once addrB answers its own challenge, addrB takes over and addrA is evicted.
+	tun.handleAuthRequest([]byte("auth|alice|n3|"+tokenB), addrB)
+	gotNonce, _, ok = parseAssignMessage(readReply(peerB))
+	if !ok || gotNonce != "n3" {
+		t.Fatalf("addrB valid challenge response failed: nonce=%q ok=%v", gotNonce, ok)
+	}
+	if _, ok := tun.activeClients[addrA.AddrPort()]; ok {
+		t.Fatal("addrA stayed active after addrB proved receipt")
+	}
+	if got := loadClientAddrForTunnelIP(t, tun, "10.0.0.2"); got.AddrPort() != addrB.AddrPort() {
+		t.Fatalf("tunnelIPtoClient = %s, want %s", got, addrB)
+	}
+
+	// 6. Unknown secret returns deny echoing the client's nonce.
+	tun.handleAuthRequest([]byte("auth|mallory|n4"), addrB)
+	denyNonce, reason, ok := parseDenyMessage(readReply(peerB))
+	if !ok || denyNonce != "n4" || reason != "unknown secret" {
+		t.Fatalf("unexpected deny reply: nonce=%q reason=%q ok=%v", denyNonce, reason, ok)
+	}
+}
+
+func TestClientRejectsForgedControlNonces(t *testing.T) {
+	tun := &tunnel{
+		log:         discardLogger{},
+		assignCh:    make(chan netip.Prefix, 1),
+		denyCh:      make(chan string, 1),
+		challengeCh: make(chan authChallenge, 1),
+	}
+	tun.setAuthNonce("expected-nonce")
+
+	tun.handleChallenge([]byte("challenge|wrong-nonce|tok"))
+	tun.handleAssignment([]byte("assign|wrong-nonce|10.0.0.2/24"))
+	tun.handleDenial([]byte("deny|wrong-nonce|forged"))
+
+	select {
+	case <-tun.challengeCh:
+		t.Fatal("challenge with wrong nonce was accepted")
+	case <-tun.assignCh:
+		t.Fatal("assignment with wrong nonce was accepted")
+	case <-tun.denyCh:
+		t.Fatal("denial with wrong nonce was accepted")
+	default:
+	}
+	if got := tun.drops.control.Load(); got != 3 {
+		t.Fatalf("drops.control = %d, want 3", got)
+	}
+
+	tun.handleDenial([]byte("deny|expected-nonce|unknown secret"))
+	select {
+	case reason := <-tun.denyCh:
+		if reason != "unknown secret" {
+			t.Fatalf("denyCh = %q, want %q", reason, "unknown secret")
+		}
+	default:
+		t.Fatal("denial with matching nonce was dropped")
+	}
+}

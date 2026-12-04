@@ -100,7 +100,15 @@ func appendGROSize(dst []byte, gsoSize int) []byte {
 // appendUDPControl appends one SOL_UDP control message carrying a 16-bit size.
 func appendUDPControl(dst []byte, typ int32, size int) []byte {
 	start := len(dst)
-	dst = append(dst, make([]byte, gsoControlSize)...)
+	need := start + gsoControlSize
+	if cap(dst) >= need {
+		dst = dst[:need]
+	} else {
+		grown := make([]byte, need, max(need, cap(dst)*2))
+		copy(grown, dst)
+		dst = grown
+	}
+	clear(dst[start:need])
 	hdr := (*unix.Cmsghdr)(unsafe.Pointer(&dst[start]))
 	hdr.Level = unix.SOL_UDP
 	hdr.Type = typ
