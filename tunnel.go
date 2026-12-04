@@ -374,7 +374,7 @@ func (t *tunnel) run(ctx context.Context) {
 			t.log.Fatalf("error resolving server address %q: %v", t.netAddr, err)
 		}
 		t.setServerAddr(raddr)
-		// Pin the server to the current default route, so that replacing the
+		// Pin the server to the path it currently uses, so that replacing the
 		// default route with this tunnel later does not send the outer UDP
 		// packets into the tunnel and loop it.
 		if !t.noServerRoute {
@@ -815,38 +815,62 @@ func (t *tunnel) applyLocalAddr(addr string) {
 	t.localAddrMu.Unlock()
 }
 
-// pinServerRoute installs a host route that keeps server traffic on the current
-// default route, so the outer UDP packets never follow a default route that has
+// pinServerRoute installs a host route that keeps server traffic on the path it
+// already uses, so the outer UDP packets never follow a default route that has
 // been replaced with the tunnel device. That is the loop the README warns about.
 //
-// The current default route is read first: if it already points at the tunnel
-// device, pinning would route the server into the tunnel and create the loop it
-// is meant to prevent, so the route is left alone. That check uses the device
-// name actually in use, which is kernel-assigned when TunnelDevice is empty.
+// The path is read with "ip route get <server>", which asks the kernel to
+// resolve that specific destination. Parsing "ip route show default" instead
+// would see only the main table, so it would miss an "ip rule" pointing at
+// another table and miss a more-specific route to the server; in both cases the
+// gateway it reports is not the one the packets actually use.
 //
-// It reports whether a route was installed, so the caller knows whether there is
-// anything to remove on shutdown.
+// If that path already runs through the tunnel device, pinning would create the
+// very loop it is meant to prevent, so the route is left alone. The check uses
+// the device name actually in use, which is kernel-assigned when TunnelDevice is
+// empty.
+//
+// It reports whether this call created the route, so the caller knows whether
+// there is anything to remove on shutdown.
 func (t *tunnel) pinServerRoute(ip net.IP) (bool, error) {
 	if ip == nil || ip.IsUnspecified() {
 		return false, nil
 	}
-	out, err := exec.Command("ip", "route", "show", "default").Output()
+	out, err := exec.Command("ip", "route", "get", ip.String()).Output()
 	if err != nil {
-		return false, fmt.Errorf("reading default route: %v", err)
+		return false, fmt.Errorf("reading route to server: %v", err)
 	}
-	dr, err := parseDefaultRoute(out)
+	sr, err := parseRouteGet(out)
 	if err != nil {
 		return false, err
 	}
-	if dev := t.tunnelDevice(); dev != "" && dr.device == dev {
-		return false, fmt.Errorf("default route already points at %s; not routing the server into the tunnel", dr.device)
+	if dev := t.tunnelDevice(); dev != "" && sr.device == dev {
+		return false, fmt.Errorf("route to the server already points at %s; not routing the server into the tunnel", sr.device)
 	}
-	args := serverRouteArgs(ip, dr)
+	args := serverRouteArgs(ip, sr)
+	// Only take ownership of the host route when there was none. If one already
+	// exists, replacing it would report success and the caller would then remove
+	// a route on exit that this process never created, silently undoing an
+	// operator's (or the startup script's) pin.
+	existed := t.hasServerRoute(ip)
 	if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
 		return false, fmt.Errorf("ip %s: %v: %s", strings.Join(args, " "), err, bytes.TrimSpace(out))
 	}
-	t.log.Printf("pinned server route: %s/32 via %s dev %s", ip, dr.gateway, dr.device)
-	return true, nil
+	t.log.Printf("pinned server route: %s/32 via %s dev %s", ip, sr.gateway, sr.device)
+	return !existed, nil
+}
+
+// hasServerRoute reports whether a host route for ip is already installed. The
+// presence check is what separates "I created this route" from "I found one and
+// overwrote it", which decides whether shutdown may delete it.
+func (t *tunnel) hasServerRoute(ip net.IP) bool {
+	out, err := exec.Command("ip", "route", "show", ip.String()+"/32").Output()
+	if err != nil {
+		// On error assume it exists, so shutdown leaves it alone. Removing a
+		// route that something else needs is worse than leaving a stale one.
+		return true
+	}
+	return len(bytes.TrimSpace(out)) > 0
 }
 
 // unpinServerRoute removes the host route pinServerRoute installed. Without it

@@ -26,10 +26,15 @@ constraints next, and resolved items marked `[FIXED]` below.
 ### 2. [PARTIALLY FIXED] The pinned server route can outlive `SIGKILL` or gateway changes
 
 - **Fixed (clean & fatal exits):** `run` removes the pinned `/32` host route
-  via `defer t.unpinServerRoute` (`tunnel.go:378-388`, `tunnel.go:855-864`) on
+  via `defer t.unpinServerRoute` (`tunnel.go:380-390`, `tunnel.go:879-892`) on
   both `SIGINT`/`SIGTERM` shutdown and fatal client control errors (`fail`,
-  `tunnel.go:219-229`, `437`, `463`). `README.md:166-171` documents the manual
+  `tunnel.go:219-229`, `437`, `463`). `README.md:182-186` documents the manual
   `ip route del` command for `SIGKILL`.
+- **Fixed (ownership):** `pinServerRoute` records whether the host route existed
+  before (`hasServerRoute`, `tunnel.go:866-877`) and returns `pinned=false` when
+  it did, so a route an operator or startup script installed is not deleted on
+  exit. Verified live: a pre-existing route survives the client's shutdown,
+  while a route the client created is removed.
 - **Remaining:** `SIGKILL` still bypasses cleanup, and DHCP/Wi-Fi gateway
   changes while running are not tracked.
 
@@ -136,11 +141,21 @@ preventing both `time.Duration` overflow and `>= 90s` server eviction
 `/8`–`/30` and rejects `serverIP` matching the subnet's network or broadcast
 address (`tunnel_config_test.go:64-130`, `README.md:186-193`).
 
-### 14. [FIXED] `parseDefaultRoute` always picks the first default route
+### 14. [FIXED] The pinned route was derived from the main table's default route
 
-`parseDefaultRoute` (`route.go:27-68`) parses route metrics and selects the
-default route with the lowest metric (defaulting omitted metrics to `0`),
-matching kernel routing (`route_test.go:31-47`, `README.md:160-161`).
+The old `parseDefaultRoute` read `ip route show default`, which sees only the
+main table. It missed an `ip rule` pointing at another table and missed a
+more-specific route to the server, so the gateway it reported could differ from
+the one the packets actually use, and pinning that path broke connectivity.
+
+`pinServerRoute` now resolves the destination itself with
+`ip route get <server>`, which honours policy routing and more-specific routes
+(`parseRouteGet`, `route.go:35-70`, `route_test.go:9-75`). Verified live against
+a table-100 `ip rule`: `show default` reported `eth0` in the main table, while
+`route get` reported the policy-selected path, which is what the client pins.
+The pin deliberately stays in main, which is the fallback table a lookup uses
+when the rule's table has no match, and the kernel refuses a main route whose
+gateway main cannot reach (`README.md:155-186`).
 
 ### 15. [FIXED] Stale cleanup holds `activeClientsMu` across logging and auth release
 

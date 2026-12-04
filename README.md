@@ -154,23 +154,32 @@ itself.
 
 **The client's outer UDP packets must not follow that default route into the
 tunnel, or the tunnel loops.** To prevent that, the client pins the server's
-public address to the default route in effect at startup, before it can be
-replaced:
+public address to the path in effect at startup, before it can be replaced:
 
 ```
 root@client.example.com $ ip route show 203.0.113.5/32
 203.0.113.5 via 192.168.1.1 dev eth0
 ```
 
-This is automatic, using the address `server.example.com` resolves to and the
-gateway and interface of the default route. When several default routes exist,
-the one with the lowest metric is used, which is the one the kernel routes over.
-It is skipped if the default route already points at the tunnel device. Set
-`NoServerRoute` in the client configuration to disable it and manage the host
-route yourself.
+This is automatic. The client asks the kernel how it would reach the resolved
+address (`ip route get`), which is the path the packets actually take: it
+honours policy routing (`ip rule` and non-main tables) and more-specific routes.
+Reading the default route instead would report the main table's gateway even
+when a rule sends this traffic elsewhere.
 
-The host route is removed when the client shuts down, so it does not outlive the
-process. If the client is killed with `SIGKILL`, remove it by hand:
+The pin itself goes into the main table. That is where the lookup falls back
+when a policy rule's table has no match, so the server stays off the tunnel even
+if a WAN failover drops the policy route. A main route whose gateway main cannot
+reach is rejected by the kernel, so this fails loudly rather than blackholing.
+
+It is skipped if that path already runs through the tunnel device, since pinning
+it would create the loop it is meant to prevent. Set `NoServerRoute` in the
+client configuration to disable it and manage the host route yourself.
+
+Only a host route the client created is removed on shutdown, so a route an
+operator (or a startup script) installed survives a client restart. A route the
+client did create does not outlive the process. If the client is killed with
+`SIGKILL`, its route may remain; remove it by hand:
 
 ```
 root@client.example.com $ ip route del 203.0.113.5/32
@@ -203,9 +212,9 @@ The configuration file is JSON. Supported fields are:
 * `Secret`: What this client presents to authenticate, in `user:pass` form.
   Required in client mode, ignored in server mode.
 * `NoServerRoute`: Optional client boolean. The client pins the server's public
-  address to its current default route so that replacing the default route with
-  the tunnel does not loop the outer UDP packets back into it. Set this to
-  `true` to skip that and manage the host route yourself.
+  address to the path it currently uses (`ip route get`), so that replacing the
+  default route with the tunnel does not loop the outer UDP packets back into
+  it. Set this to `true` to skip that and manage the host route yourself.
 * `Server`: Required UDP address. Use `":PORT"` for server mode and
   `"HOST:PORT"` for client mode.
 * `HeartbeatInterval`: Optional client heartbeat interval in seconds. The
