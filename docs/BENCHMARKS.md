@@ -49,7 +49,7 @@ datagrams at 9020 bytes over a 9000 bridge, which was verified to deliver
 
 | Streams | Implementation | MTU 1420 median | Jumbo median | Paired ratio (jumbo/1420) | Cores/Gbit/s 1420 → jumbo |
 | ------: | -------------- | --------------: | -----------: | ------------------------: | ------------------------: |
-| 1 | udptunnel (GSO/GRO) | 4.72 | 8.91 | 1.88× (1.88–1.94) | 0.63 → 0.34 |
+| 1 | udptunnel (GSO/GRO) | 4.72 | 8.91 | 1.88× (1.87–1.94) | 0.63 → 0.34 |
 | 4 | udptunnel (GSO/GRO) | 4.58 | 8.30 | 1.82× (1.74–1.85) | 0.67 → 0.35 |
 | 1 | WireGuard-go userspace | 4.70 | 7.72 | 1.64× (1.64–1.65) | 1.20 → 0.74 |
 | 4 | WireGuard-go userspace | 4.40 | 7.91 | 1.80× (1.78–1.83) | 1.24 → 0.76 |
@@ -57,7 +57,9 @@ datagrams at 9020 bytes over a 9000 bridge, which was verified to deliver
 | 4 | Raw network | 69.92 | 86.74 | 1.22× | 0.10 → 0.08 |
 
 Throughput in Gbit/s; ranges: udptunnel jumbo 8.86–8.98 (P=1) and
-8.24–8.35 (P=4), 1420 legs as in the main table. Retransmits were zero at
+8.24–8.35 (P=4); the 1420 legs were measured as paired controls in this
+same interleaved A/B run, not taken from the main table above.
+Retransmits were zero at
 P=1 for both tunnel legs; at P=4 udptunnel counted 331–425 (jumbo) vs
 617–934 (1420) while WireGuard-go reported zero. A jumbo profile at
 8.27 Gbit/s showed the same shape with larger copies: `Syscall6` flat
