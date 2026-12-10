@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Compare the throughput of udptunnel against a userspace WireGuard
-# implementation (wireguard-go) in an identical topology.
+# implementation (wireguard-go) in an identical topology, plus a raw
+# (no-tunnel) baseline on the same bridge so tunnel overhead against the
+# ceiling is visible.
 #
 # The two tunnel endpoints run in two rootless Podman containers on a shared
 # bridge network, each with its own TUN device, exactly as two hosts would be
 # separated by a router. Only the tunnel implementation differs between runs:
 # the container images, the bridge, the TUN MTU, the IP addresses and the
-# iperf3 parameters are the same.
+# iperf3 parameters are the same. The raw baseline runs in the same two
+# containers (ethernet MTU set to the tunnel MTU) with traffic sent directly
+# over the bridge and no tunnel at all.
 #
 # Requirements on the host:
 #   - podman (rootless is fine) with /dev/net/tun available
@@ -16,6 +20,8 @@
 # Usage:
 #   scripts/bench/compare.sh            # default: 3 trials, 5s each, P=1 and P=4
 #   TRIALS=5 DURATION=10 scripts/bench/compare.sh
+#   MTU=1420 scripts/bench/compare.sh   # ethernet+TUN MTU for every leg (default 1420)
+#   SKIP_RAW=1 scripts/bench/compare.sh # skip the no-tunnel baseline leg
 #
 # Output is CSV on stdout: implementation,streams,trial,gbits_per_sec
 #
@@ -39,6 +45,7 @@ WG_VERSION=${WG_VERSION:-v0.0.0-20261024220952-b3bc704ef0ee}
 SRV_IP=192.168.88.2
 CLI_IP=192.168.88.3
 PORT=18000
+MTU=${MTU:-1420}
 
 cleanup() {
   podman rm -f bench-srv bench-cli >/dev/null 2>&1 || true
@@ -124,7 +131,7 @@ LOG_LEVEL=error /w/wireguard-go -f wg0 &
 sleep 1
 python3 /w/wguapi.py wg0 /w/srv.conf
 ip addr add 10.0.0.1/24 dev wg0
-ip link set wg0 mtu 1420 up
+ip link set wg0 mtu '"$MTU"' up
 exec sleep infinity'
   local cli='apt-get -qq update >/dev/null 2>&1; apt-get -qq install -y iproute2 iputils-ping iperf3 python3 >/dev/null 2>&1
 mkdir -p /var/run/wireguard
@@ -133,7 +140,7 @@ LOG_LEVEL=error /w/wireguard-go -f wg0 &
 sleep 1
 python3 /w/wguapi.py wg0 /w/cli.conf
 ip addr add 10.0.0.2/24 dev wg0
-ip link set wg0 mtu 1420 up
+ip link set wg0 mtu '"$MTU"' up
 exec sleep infinity'
   podman run -d --name bench-srv --network "$NET" --ip "$SRV_IP" \
     --device /dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW -v "$WORK:/w:ro" "$IMAGE" \
@@ -143,9 +150,39 @@ exec sleep infinity'
     sh -c "$cli" >/dev/null
 }
 
+# start_raw starts the two containers with no tunnel at all: plain bridge
+# traffic between $CLI_IP and $SRV_IP, with the ethernet MTU set to $MTU so
+# the packet size (and TCP MSS) matches the tunnel legs. This is the ceiling
+# the tunnels are measured against.
+start_raw() {
+  prepare
+  local common='apt-get -qq update >/dev/null 2>&1; apt-get -qq install -y iproute2 iputils-ping iperf3 >/dev/null 2>&1
+dev=$(ip route show default | sed -n '\''s/.*dev \([A-Za-z0-9_]*\).*/\1/p'\'' | head -1)
+if [ -n "$dev" ]; then ip link set dev "$dev" mtu '"$MTU"' up; fi
+exec sleep infinity'
+  podman run -d --name bench-srv --network "$NET" --ip "$SRV_IP" \
+    --cap-add NET_ADMIN --cap-add NET_RAW -v "$WORK:/w:ro" "$IMAGE" \
+    sh -c "$common" >/dev/null
+  podman run -d --name bench-cli --network "$NET" --ip "$CLI_IP" \
+    --cap-add NET_ADMIN --cap-add NET_RAW -v "$WORK:/w:ro" "$IMAGE" \
+    sh -c "$common" >/dev/null
+}
+
+wait_raw() {
+  log "waiting for raw bridge reachability"
+  for _ in $(seq 1 180); do
+    if podman exec bench-cli ping -c1 -W1 "$SRV_IP" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "raw bridge never came up" >&2
+  exit 1
+}
+
 wait_tunnel() {
   log "waiting for the tunnel to come up"
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 180); do
     if podman exec bench-cli sh -c 'ip -4 addr show | grep -q "inet 10.0.0."' 2>/dev/null; then
       if podman exec bench-cli ping -c1 -W1 10.0.0.1 >/dev/null 2>&1; then
         return 0
@@ -159,7 +196,7 @@ wait_tunnel() {
 }
 
 run_matrix() {
-  local impl=$1
+  local impl=$1 target=${2:-10.0.0.1}
   for p in 1 4; do
     for trial in $(seq 1 "$TRIALS"); do
       podman exec bench-srv sh -c 'pkill iperf3 2>/dev/null || true' || true
@@ -167,7 +204,7 @@ run_matrix() {
       podman exec bench-srv iperf3 -s -1 -D >/dev/null 2>&1
       sleep 1
       local gbps
-      gbps=$(podman exec bench-cli iperf3 -c 10.0.0.1 -t "$DURATION" -P "$p" 2>/dev/null \
+      gbps=$(podman exec bench-cli iperf3 -c "$target" -t "$DURATION" -P "$p" 2>/dev/null \
         | awk '/receiver/ {print $(NF-2)}' | tail -1)
       echo "$impl,$p,$trial,$gbps"
     done
@@ -189,6 +226,13 @@ EOF
 cp "$REPO/scripts/bench/wguapi.py" "$WORK/wguapi.py"
 
 echo "implementation,streams,trial,gbits_per_sec"
+
+if [ -z "${SKIP_RAW:-}" ]; then
+  log "raw baseline (no tunnel, bridge MTU $MTU)"
+  start_raw
+  wait_raw
+  run_matrix raw "$SRV_IP"
+fi
 
 log "udptunnel (GSO/GRO on)"
 start_udptunnel srv.json cli.json
