@@ -240,11 +240,13 @@ the raw medians across separate blocks of time, are the headline result.
 
 Two labelling notes. First, the fresh run did **not** capture steal, load
 average, or cpu-frequency governor state. A **review-time snapshot** of this
-host (taken after the run, during review) showed cumulative steal 0.65%
-from `/proc/stat`, a load average of 4.58–6.61 on 8 vCPUs, and no cpufreq
-governor sysfs exposed by the VM ("governor: not exposed by hypervisor");
-when rechecked at documentation time, `/sys/devices/system/cpu/cpufreq/policy0/scaling_governor`
-was likewise absent. Neither snapshot is a measurement from during the run,
+host (taken after the run, during review) showed a load average of
+4.58–6.61 on 8 vCPUs and no cpufreq governor sysfs exposed by the VM
+("governor: not exposed by hypervisor"); cumulative steal recomputed from
+`/proc/stat` (steal field, cumulative since boot) at documentation time is
+0.00%. When rechecked at documentation time,
+`/sys/devices/system/cpu/cpufreq/policy0/scaling_governor` was likewise
+absent. Neither snapshot is a measurement from during the run,
 and the split of any run-to-run variance among steal, co-tenant load, and
 governor/thermal state cannot be recovered after the fact. Second, the RAM
 and TCP-sysctl values in the table above were read on this host at
