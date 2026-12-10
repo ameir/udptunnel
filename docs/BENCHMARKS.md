@@ -15,12 +15,6 @@ across the tunnel.
 
 ## TL;DR
 
-On the machine described below, forwarding a single iperf3 TCP stream across
-the tunnel, udptunnel is faster than userspace WireGuard, and turning
-udptunnel's GSO/GRO off roughly halves its throughput (as the README's tuning
-section already says). These are loopback-in-containers numbers, not WAN
-numbers; treat the ratios, not the absolute Gbit/s, as the result.
-
 On the machine described below, forwarding iperf3 TCP across the tunnel,
 udptunnel with GSO/GRO on (the default) is faster than userspace WireGuard at
 both one and four streams, in the same topology. Turning udptunnel's GSO/GRO
