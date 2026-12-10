@@ -108,7 +108,7 @@ any other address is dropped, so point the client at a single stable endpoint.
 The client authenticates by presenting its `Secret`, and the server replies
 with an address from the pool, which the client applies to its tunnel device. A
 client does not choose its own address; `TunnelAddress` is used only in server
-mode and is ignored in a client configuration.
+mode and is ignored (with a warning) in a client configuration.
 
 Assignments are stable: the server remembers which address belongs to which
 secret for as long as it runs, so a client that reconnects (or whose public
@@ -227,22 +227,26 @@ root@client.example.com $ ip route replace default via 192.168.1.1 dev eth0
 
 ## Configuration ##
 
-The configuration file is JSON. Supported fields are:
+The configuration file is JSON. Supported fields are (unknown or misspelled
+field names are ignored rather than rejected, so check the daemon's
+`loaded config` startup log if a setting seems to have no effect):
 
 * `LogFile`: Optional path for daemon logs. Logs go to stderr when omitted.
 * `TunnelDevice`: Optional TUN device name. The kernel chooses a name when
   omitted.
 * `TunnelAddress`: The private IPv4 address of the server's tunnel device.
-  Required in server mode, ignored in client mode. It must be a host address
-  inside `TunnelNetwork`, not the network or broadcast address.
+  Required in server mode, ignored in client mode (a warning is logged if it
+  is set there). It must be a host address inside `TunnelNetwork`, not the
+  network or broadcast address.
 * `TunnelNetwork`: The IPv4 subnet (CIDR) the server allocates client addresses
   from, such as `"10.0.0.0/24"`. The server address must be inside it, and the
   prefix must be between `/8` and `/30` so there is room for the network
   address, the broadcast address, the server, and at least one client. Required
   in server mode, ignored in client mode.
 * `AllowedClients`: The secrets a client may present, each in `user:pass` form.
-  Required in server mode, ignored in client mode. The name before the colon is
-  what the server logs when that client connects.
+  Required in server mode, ignored in client mode. Entries must be unique; a
+  duplicate or malformed entry is a fatal startup error. The name before the
+  colon is what the server logs when that client connects.
 * `Secret`: What this client presents to authenticate, in `user:pass` form.
   Required in client mode, ignored in server mode.
 * `NoServerRoute`: Optional client boolean. The client pins the server's public
@@ -252,19 +256,23 @@ The configuration file is JSON. Supported fields are:
 * `Server`: Required UDP address. Use `":PORT"` for server mode and
   `"HOST:PORT"` for client mode.
 * `HeartbeatInterval`: Optional client heartbeat interval in seconds. The
-  default is `30`. It must be at most `60`, because the server expires a client
-  it has not heard from within 90 seconds.
-* `MTU`: Optional TUN device MTU. The default is `1420`. Values above `1472`
-  are accepted with a warning because they fragment on a 1500-byte path, and
-  values above `65507` are refused because such a packet cannot fit in one UDP
-  datagram.
+  default is `30` (an explicit `0` also selects the default). In client mode
+  it must be at most `60`, because the server expires a client it has not
+  heard from within 90 seconds. In server mode this field is ignored
+  entirely, so an out-of-range value in a shared config does not block
+  server startup.
+* `MTU`: Optional TUN device MTU. The default is `1420` (omit the field, or
+  leave it `0`). Values above `1472` are accepted with a warning because they
+  fragment on a 1500-byte path; values above `65507` and negative values are
+  refused, the former because such a packet cannot fit in one UDP datagram.
 * `DisableGsoGro`: Optional boolean. Leave it as `false` unless you need to
   disable GSO/GRO offload on the **outer UDP socket** for kernel or environment
   compatibility. The TUN device's own offload path is always enabled.
 * `CPUProfile`, `CPUProfileSeconds`: Optional diagnostics. `CPUProfile` is a
-  path to write a pprof CPU profile to, and `CPUProfileSeconds` stops the
-  profile automatically after that many seconds so it is flushed even if the
-  process is killed. Leave both unset in normal operation.
+  path to write a pprof CPU profile to. `CPUProfileSeconds` only takes effect
+  together with `CPUProfile`: when positive, it stops the profile
+  automatically after that many seconds so it is flushed even if the process
+  is killed. Leave both unset in normal operation.
 
 Secrets are sent in cleartext over the same unencrypted UDP channel as
 tunnel traffic, so they identify clients to the server but do not protect
@@ -481,8 +489,9 @@ a substitute for WireGuard.
   secret silently (so a spoofer cannot probe the allow-list), so the client
   retries every couple of seconds instead of being told why. Check the server's
   `loaded config` line and `AllowedClients`, and the client's `Secret`.
-* **`HeartbeatInterval must be at most 60 seconds`** — the server expires a
-  client after 90 seconds, so longer heartbeats are refused. Lower the value.
+* **`HeartbeatInterval must be at most 60 seconds` (client mode)** — the server
+  expires a client after 90 seconds, so longer heartbeats are refused. Lower
+  the value.
 * **`MTU ... is larger than ...`** — the MTU exceeds 65507, the largest IP
   packet that fits in one UDP datagram. Use the default 1420 unless you have a
   reason not to.
