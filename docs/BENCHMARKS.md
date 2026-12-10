@@ -169,7 +169,7 @@ All values in Gbit/s at the iperf3 receiver.
 | Go toolchain    | `go1.27.0 linux/amd64`                                       |
 | Container tool  | `podman 6.2.1` (rootless)                                    |
 | Image           | `docker.io/library/ubuntu:24.04`                             |
-| udptunnel rev   | `0b74646` (branch `ameir/release-readiness`)                 |
+| udptunnel rev   | `8988d3b` datapath code (branch `ameir/release-readiness`)  |
 | wireguard-go    | `v0.0.0-20261024220952-b3bc704ef0ee` (v0.0.20250522)         |
 | TUN MTU         | 1420                                                         |
 | Socket buffers  | 4 MiB request granted (`net.core.{r,w}mem_max` = 4 MiB)      |
