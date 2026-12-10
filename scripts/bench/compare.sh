@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Compare the throughput of udptunnel against a userspace WireGuard
+# implementation (wireguard-go) in an identical topology.
+#
+# The two tunnel endpoints run in two rootless Podman containers on a shared
+# bridge network, each with its own TUN device, exactly as two hosts would be
+# separated by a router. Only the tunnel implementation differs between runs:
+# the container images, the bridge, the TUN MTU, the IP addresses and the
+# iperf3 parameters are the same.
+#
+# Requirements on the host:
+#   - podman (rootless is fine) with /dev/net/tun available
+#   - a Go toolchain (to build udptunnel and wireguard-go)
+#   - internet access from the containers to install iproute2/iperf3 once
+#
+# Usage:
+#   scripts/bench/compare.sh            # default: 3 trials, 5s each, P=1 and P=4
+#   TRIALS=5 DURATION=10 scripts/bench/compare.sh
+#
+# Output is CSV on stdout: implementation,streams,trial,gbits_per_sec
+#
+# Caveats (also in docs/BENCHMARKS.md): this measures userspace forwarding
+# between two containers on one physical host over a virtual bridge, not a
+# real WAN. It compares userspace WireGuard (wireguard-go) to udptunnel, both
+# doing their crypto/forwarding in userspace; it is not a comparison against
+# the kernel WireGuard module.
+set -euo pipefail
+
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+WORK=${WORK:-$(mktemp -d)}
+TRIALS=${TRIALS:-3}
+DURATION=${DURATION:-5}
+NET=${NET:-udptun-bench}
+SUBNET=${SUBNET:-192.168.88.0/24}
+IMAGE=${IMAGE:-docker.io/library/ubuntu:24.04}
+WG_VERSION=${WG_VERSION:-v0.0.0-20261024220952-b3bc704ef0ee}
+
+SRV_IP=192.168.88.2
+CLI_IP=192.168.88.3
+PORT=18000
+
+cleanup() {
+  podman rm -f bench-srv bench-cli >/dev/null 2>&1 || true
+  podman network rm "$NET" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+log() { echo "==> $*" >&2; }
+
+log "building udptunnel"
+( cd "$REPO" && CGO_ENABLED=0 go build -o "$WORK/udptunnel" . )
+
+log "building wireguard-go $WG_VERSION"
+mkdir -p "$WORK/wg"
+cat >"$WORK/wg/go.mod" <<EOF
+module wgbuild
+
+go 1.26.0
+
+require golang.zx2c4.com/wireguard $WG_VERSION
+EOF
+( cd "$WORK/wg" && GOFLAGS=-mod=mod CGO_ENABLED=0 \
+    go build -o "$WORK/wireguard-go" golang.zx2c4.com/wireguard )
+
+log "generating WireGuard keys"
+podman run --rm -v "$WORK:/w" "$IMAGE" sh -c '
+  apt-get -qq update >/dev/null 2>&1
+  apt-get -qq install -y wireguard-tools >/dev/null 2>&1
+  umask 077
+  wg genkey > /w/srv.key; wg pubkey < /w/srv.key > /w/srv.pub
+  wg genkey > /w/cli.key; wg pubkey < /w/cli.key > /w/cli.pub
+  {
+    echo "[Interface]"
+    echo "PrivateKey = $(cat /w/srv.key)"
+    echo "ListenPort = '"$PORT"'"
+    echo "[Peer]"
+    echo "PublicKey = $(cat /w/cli.pub)"
+    echo "AllowedIPs = 10.0.0.2/32"
+  } > /w/srv.conf
+  {
+    echo "[Interface]"
+    echo "PrivateKey = $(cat /w/cli.key)"
+    echo "[Peer]"
+    echo "PublicKey = $(cat /w/srv.pub)"
+    echo "Endpoint = '"$SRV_IP:$PORT"'"
+    echo "AllowedIPs = 10.0.0.1/32"
+    echo "PersistentKeepalive = 25"
+  } > /w/cli.conf
+  chmod 644 /w/*.conf
+'
+
+prepare() {
+  podman rm -f bench-srv bench-cli >/dev/null 2>&1 || true
+  podman network rm "$NET" >/dev/null 2>&1 || true
+  podman network create --subnet "$SUBNET" "$NET" >/dev/null
+}
+
+# start_udptunnel <srv-json> <cli-json>
+start_udptunnel() {
+  prepare
+  local common='apt-get -qq update >/dev/null 2>&1; apt-get -qq install -y iproute2 iputils-ping iperf3 >/dev/null 2>&1; exec /w/udptunnel /w/CONF'
+  podman run -d --name bench-srv --network "$NET" --ip "$SRV_IP" \
+    --device /dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW -v "$WORK:/w:ro" "$IMAGE" \
+    sh -c "${common/CONF/$1}" >/dev/null
+  podman run -d --name bench-cli --network "$NET" --ip "$CLI_IP" \
+    --device /dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW -v "$WORK:/w:ro" "$IMAGE" \
+    sh -c "${common/CONF/$2}" >/dev/null
+}
+
+# start_wireguard starts wireguard-go in both containers and configures it
+# through its UAPI socket.
+start_wireguard() {
+  prepare
+  local srv='apt-get -qq update >/dev/null 2>&1; apt-get -qq install -y iproute2 iputils-ping iperf3 python3 >/dev/null 2>&1
+mkdir -p /var/run/wireguard
+export WG_PROCESS_FOREGROUND=1
+LOG_LEVEL=error /w/wireguard-go -f wg0 &
+sleep 1
+python3 /w/wguapi.py wg0 /w/srv.conf
+ip addr add 10.0.0.1/24 dev wg0
+ip link set wg0 mtu 1420 up
+exec sleep infinity'
+  local cli='apt-get -qq update >/dev/null 2>&1; apt-get -qq install -y iproute2 iputils-ping iperf3 python3 >/dev/null 2>&1
+mkdir -p /var/run/wireguard
+export WG_PROCESS_FOREGROUND=1
+LOG_LEVEL=error /w/wireguard-go -f wg0 &
+sleep 1
+python3 /w/wguapi.py wg0 /w/cli.conf
+ip addr add 10.0.0.2/24 dev wg0
+ip link set wg0 mtu 1420 up
+exec sleep infinity'
+  podman run -d --name bench-srv --network "$NET" --ip "$SRV_IP" \
+    --device /dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW -v "$WORK:/w:ro" "$IMAGE" \
+    sh -c "$srv" >/dev/null
+  podman run -d --name bench-cli --network "$NET" --ip "$CLI_IP" \
+    --device /dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW -v "$WORK:/w:ro" "$IMAGE" \
+    sh -c "$cli" >/dev/null
+}
+
+wait_tunnel() {
+  log "waiting for the tunnel to come up"
+  for _ in $(seq 1 60); do
+    if podman exec bench-cli sh -c 'ip -4 addr show | grep -q "inet 10.0.0."' 2>/dev/null; then
+      if podman exec bench-cli ping -c1 -W1 10.0.0.1 >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  echo "tunnel did not come up; server log:" >&2
+  podman logs bench-srv >&2 || true
+  exit 1
+}
+
+run_matrix() {
+  local impl=$1
+  for p in 1 4; do
+    for trial in $(seq 1 "$TRIALS"); do
+      podman exec bench-srv sh -c 'pkill iperf3 2>/dev/null || true' || true
+      podman exec bench-cli sh -c 'pkill iperf3 2>/dev/null || true' || true
+      podman exec bench-srv iperf3 -s -1 -D >/dev/null 2>&1
+      sleep 1
+      local gbps
+      gbps=$(podman exec bench-cli iperf3 -c 10.0.0.1 -t "$DURATION" -P "$p" 2>/dev/null \
+        | awk '/receiver/ {print $(NF-2)}' | tail -1)
+      echo "$impl,$p,$trial,$gbps"
+    done
+  done
+}
+
+cat >"$WORK/srv.json" <<EOF
+{"TunnelAddress":"10.0.0.1","TunnelNetwork":"10.0.0.0/24","Server":":$PORT","AllowedClients":["bench:bench"]}
+EOF
+cat >"$WORK/cli.json" <<EOF
+{"Server":"$SRV_IP:$PORT","Secret":"bench:bench","NoServerRoute":true}
+EOF
+cat >"$WORK/srv-nogso.json" <<EOF
+{"TunnelAddress":"10.0.0.1","TunnelNetwork":"10.0.0.0/24","Server":":$PORT","AllowedClients":["bench:bench"],"DisableGsoGro":true}
+EOF
+cat >"$WORK/cli-nogso.json" <<EOF
+{"Server":"$SRV_IP:$PORT","Secret":"bench:bench","NoServerRoute":true,"DisableGsoGro":true}
+EOF
+cp "$REPO/scripts/bench/wguapi.py" "$WORK/wguapi.py"
+
+echo "implementation,streams,trial,gbits_per_sec"
+
+log "udptunnel (GSO/GRO on)"
+start_udptunnel srv.json cli.json
+wait_tunnel
+run_matrix udptunnel-gso
+
+log "udptunnel (GSO/GRO off)"
+start_udptunnel srv-nogso.json cli-nogso.json
+wait_tunnel
+run_matrix udptunnel-nogso
+
+log "wireguard-go"
+start_wireguard
+wait_tunnel
+run_matrix wireguard-go
+
+log "done"
