@@ -1,0 +1,60 @@
+# Changelog
+
+All notable changes to this project are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+Release-readiness pass on top of `0.0.2`: documentation, tests, and a
+reproducible benchmark against userspace WireGuard. No wire-format or
+configuration changes.
+
+### Added
+
+* `docs/BENCHMARKS.md`: measured throughput comparison with `wireguard-go`
+  (userspace), with methodology, environment, caveats, and reproduce commands.
+* `scripts/bench/compare.sh` and `scripts/bench/wguapi.py`: the harness that
+  produces those numbers in two rootless containers on one host.
+* README sections for prerequisites, security model and limitations,
+  troubleshooting, contributing, benchmarks, and license.
+* `CONTRIBUTING.md`, `SECURITY.md`, and this `CHANGELOG.md`.
+* Datapath tests that drive `forwardOutbound`/`forwardInbound` through an
+  in-memory TUN device, and config tests for `planConfig`.
+
+### Changed
+
+* Configuration validation moved out of `loadConfig` into a testable
+  `planConfig`, so startup errors are exercised by unit tests.
+* `.gitignore` now covers `dist/`, local binaries, and test/profile artifacts.
+
+### Fixed
+
+* A server no longer rejects startup over an out-of-range `HeartbeatInterval`,
+  which only applies to the client.
+
+## [0.0.2] - 2026-12-04
+
+### Added
+
+* Client authentication and server-side address assignment from a
+  `TunnelNetwork` pool, with stable per-secret assignments.
+* `user:pass` secrets; the server logs the client name and never the password.
+* A pinned host route to the server so replacing the default route with the
+  tunnel does not loop the outer UDP packets.
+* GSO/GRO batching (`UDP_SEGMENT`/`UDP_GRO`) and a batched TUN for throughput.
+* `build.sh` for static Linux amd64/armv7/arm64 release binaries.
+
+### Changed
+
+* `NetworkAddress` renamed to `Server`.
+* Stale client sessions are expired and their routes and bindings released.
+
+## [0.0.1]
+
+Initial tagged release: point-to-point UDP tunnel between a client behind a
+NAT and an internet-reachable server, with a TUN device and a port-based
+protocol filter.
+
+[Unreleased]: https://github.com/dsnet/udptunnel/compare/0.0.2...HEAD
+[0.0.2]: https://github.com/dsnet/udptunnel/compare/0.0.1...0.0.2

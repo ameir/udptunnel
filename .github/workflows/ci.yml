@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+    branches: [master, dhcp]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "These files need gofmt:"; echo "$out"; exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: test (race)
+        run: go test -race -count=1 ./...
+
+      - name: build
+        run: |
+          CGO_ENABLED=0 go build -o /tmp/udptunnel .
+          file /tmp/udptunnel
+
+      - name: cross-compile release targets
+        run: |
+          for target in linux/amd64 linux/arm64 linux/arm; do
+            os=${target%/*}; arch=${target#*/}
+            echo "building $os/$arch"
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -o /dev/null .
+          done

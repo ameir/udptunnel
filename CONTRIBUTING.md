@@ -1,0 +1,49 @@
+# Contributing to udptunnel
+
+Thanks for taking a look. udptunnel is deliberately small: a Linux-only,
+userspace, point-to-point UDP tunnel with a weak client allow-list and no
+crypto. Please keep changes within that scope.
+
+## Before you send a change
+
+Run all of these from the repository root; they must be clean:
+
+```sh
+gofmt -l .            # prints files needing formatting; must print nothing
+go vet ./...          # must report nothing
+go test -race ./...   # must pass
+```
+
+If you touch the datapath or UDP batching, also run the benchmarks once to make
+sure you have not regressed the hot path:
+
+```sh
+go test -run '^$' -bench . ./...
+```
+
+## What we look for
+
+* **One focused change per commit**, with an imperative subject line (for
+  example, "route: resolve the path the kernel actually uses").
+* **A test for every bug fixed.** The datapath, config parsing, session
+  bookkeeping, and allocation-sensitive hot paths all have direct tests; add
+  to them rather than around them.
+* **No new per-packet allocations** on the forwarding path unless you measure
+  and justify them. Several tests assert `0 allocs/op`.
+* **Linux only.** Do not add abstractions for other operating systems without
+  agreeing the scope first.
+
+## Reporting bugs
+
+Include:
+
+* the output of `udptunnel -h` (none — it takes a config path) is not useful;
+  instead include the startup config the daemon logs (secrets are redacted),
+  the `BinaryVersion`/`BinaryGitCommit` lines, and the relevant log lines;
+* the exact `ip link`, `ip addr`, and `ip route` output around the failure;
+* your kernel version (`uname -r`), distribution, and whether you ran as root.
+
+## Security
+
+Do not file security-sensitive reports as public issues; see
+[SECURITY.md](SECURITY.md).
