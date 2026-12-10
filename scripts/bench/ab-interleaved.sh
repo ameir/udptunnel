@@ -67,7 +67,18 @@ boot() {
 # for the container's own cgroup, read inside the container. See
 # compare.sh for what the delta does and does not capture.
 container_cpu_us() {
-  podman exec "$1" awk '/^usage_usec[[:space:]]/{print $2}' /sys/fs/cgroup/cpu.stat
+  local v
+  v=$(podman exec "$1" awk '/^usage_usec[[:space:]]/{print $2}' /sys/fs/cgroup/cpu.stat) || {
+    echo "error: cannot read cgroup cpu.stat usage_usec from container $1; aborting trial" >&2
+    exit 1
+  }
+  case "$v" in
+    ''|*[!0-9]*)
+      echo "error: missing/invalid cgroup usage_usec from container $1 (got '$v'); aborting trial" >&2
+      exit 1
+      ;;
+  esac
+  printf '%s\n' "$v"
 }
 
 # parse_iperf_json: iperf3 -J on stdin ->
@@ -77,11 +88,17 @@ parse_iperf_json() {
   awk '
     /"sum_received":/ { inrecv = 1 }
     inrecv && /"bits_per_second"/ {
-      v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); bps = v + 0; inrecv = 0
+      v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); bps = v + 0; seen_bps = 1; inrecv = 0
     }
-    /"host_total":/ { v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); host = v + 0 }
-    /"remote_total":/ { v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); remote = v + 0 }
-    END { printf "%.2f %.2f %.2f", bps / 1000000000, host, remote }
+    /"host_total":/ { v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); host = v + 0; seen_host = 1 }
+    /"remote_total":/ { v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); remote = v + 0; seen_remote = 1 }
+    END {
+      if (!seen_bps || bps <= 0 || !seen_host || !seen_remote) {
+        print "error: iperf3 JSON missing sum_received bits_per_second or cpu_utilization_percent; aborting trial" > "/dev/stderr"
+        exit 2
+      }
+      printf "%.2f %.2f %.2f", bps / 1000000000, host, remote
+    }
   '
 }
 
@@ -96,16 +113,28 @@ one_trial() {
   cli_before=$(container_cpu_us abx-cli)
   srv_before=$(container_cpu_us abx-srv)
   wall0=$(date +%s%N)
-  json=$(podman exec abx-cli iperf3 -J -c 10.0.0.1 -t "$DURATION" -P "$1" 2>/dev/null)
+  json=$(podman exec abx-cli iperf3 -J -c 10.0.0.1 -t "$DURATION" -P "$1" 2>/dev/null) || {
+    echo "error: iperf3 client failed; aborting trial" >&2
+    exit 1
+  }
   wall1=$(date +%s%N)
   cli_after=$(container_cpu_us abx-cli)
   srv_after=$(container_cpu_us abx-srv)
-  read -r gbps cli_cpu srv_cpu rest <<EOF
-$(printf '%s' "$json" | parse_iperf_json)
-EOF
+  local parsed
+  parsed=$(printf '%s' "$json" | parse_iperf_json) || {
+    echo "error: cannot parse iperf3 JSON; aborting trial" >&2
+    exit 1
+  }
+  read -r gbps cli_cpu srv_cpu rest <<<"$parsed"
   awk -v cb="$cli_before" -v ca="$cli_after" -v sb="$srv_before" -v sa="$srv_after" \
       -v w0="$wall0" -v w1="$wall1" -v gbps="$gbps" -v cc="$cli_cpu" -v sc="$srv_cpu" \
-      'BEGIN { printf "%s,%s,%s,%.3f,%.3f,%.3f", gbps, cc, sc, (ca-cb)/1000000, (sa-sb)/1000000, (w1-w0)/1000000000 }'
+      'BEGIN {
+        if (ca < cb || sa < sb) {
+          print "error: negative container CPU delta (cgroup reset?); aborting trial" > "/dev/stderr"
+          exit 1
+        }
+        printf "%s,%s,%s,%.3f,%.3f,%.3f", gbps, cc, sc, (ca-cb)/1000000, (sa-sb)/1000000, (w1-w0)/1000000000
+      }'
 }
 
 echo "implementation,streams,trial,gbits_per_sec,cli_iperf_cpu_pct,srv_iperf_cpu_pct,cli_container_cpu_s,srv_container_cpu_s,trial_wall_s"
