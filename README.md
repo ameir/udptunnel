@@ -330,7 +330,7 @@ every 30 seconds for packets it rejected.
   and coalesces up to 64 datagrams per send. On a 1500-byte path this is not a
   marginal tweak: measured through the tunnel on the reference setup in
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md), turning it off drops throughput
-  from ~3.3-4.1 Gbit/s to ~1.6-1.8 Gbit/s, about 2x slower at both 1 and 4
+  from ~3.2-4.2 Gbit/s to ~1.6-1.8 Gbit/s, about 2x slower at both 1 and 4
   streams, because the syscall count rather than the byte count dominates the
   datapath. OpenWrt kernels may lack UDP_SEGMENT or UDP_GRO; the daemon logs
   `UDP_GRO unavailable` and falls back to ordinary datagrams when a coalesced

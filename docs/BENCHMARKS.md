@@ -19,27 +19,33 @@ On the machine described below, forwarding iperf3 TCP across the tunnel,
 udptunnel with GSO/GRO on (the default) is faster than userspace WireGuard at
 both one and four streams, in the same topology. Turning udptunnel's GSO/GRO
 off more than halves its throughput, which matches the README's tuning advice.
-These are loopback-in-containers numbers, not WAN numbers; treat the ratios, not
-the absolute Gbit/s, as the result.
+The no-tunnel bridge ceiling in the same setup is far above both (about
+19 Gbit/s single-stream, 58 Gbit/s at four streams), so both tunnels are bound
+by userspace forwarding, not by the link. These are loopback-in-containers
+numbers, not WAN numbers; treat the ratios, not the absolute Gbit/s, as the
+result.
 
 | Implementation     | Streams | Median | Range        | vs. wireguard-go (median) |
 | ------------------ | ------: | -----: | ------------ | ------------------------: |
-| `udptunnel` (GSO)  |       1 | 3.72   | 3.64 – 3.81  |                     +41%  |
-| `udptunnel` (GSO)  |       4 | 4.12   | 3.94 – 4.47  |                     +36%  |
-| `udptunnel` (noGSO)|       1 | 1.70   | 1.68 – 1.78  |                     −36%  |
-| `udptunnel` (noGSO)|       4 | 1.81   | 1.81 – 1.87  |                     −40%  |
-| `wireguard-go`     |       1 | 2.64   | 2.59 – 3.01  |                       —   |
-| `wireguard-go`     |       4 | 3.04   | 2.82 – 3.15  |                       —   |
+| `raw` (no tunnel)  |       1 | 19.10  | 17.00 – 19.80 |                       —   |
+| `raw` (no tunnel)  |       4 | 57.60  | 56.60 – 57.90 |                       —   |
+| `udptunnel` (GSO)  |       1 | 3.69   | 3.19 – 3.82  |                     +31%  |
+| `udptunnel` (GSO)  |       4 | 3.96   | 3.94 – 4.15  |                     +40%  |
+| `udptunnel` (noGSO)|       1 | 1.69   | 1.66 – 1.79  |                     −40%  |
+| `udptunnel` (noGSO)|       4 | 1.66   | 1.58 – 1.67  |                     −41%  |
+| `wireguard-go`     |       1 | 2.81   | 2.53 – 2.98  |                       —   |
+| `wireguard-go`     |       4 | 2.82   | 2.81 – 2.93  |                       —   |
 
-All values are Gbit/s at the iperf3 receiver, 3 trials of 5 s each. Turning GSO
-on versus off is a 2.2–2.3× difference for udptunnel; that ratio is the most
-reliable number here because it comes from the same implementation and topology.
-The absolute values drift between runs of the whole matrix (earlier runs of this
-same harness gave, for example, udptunnel GSO 3.49–3.85 and wireguard-go
-2.50–2.65 at one stream), so read them as "a few Gbit/s in this loopback setup",
-not as a precise figure. Single-stream wireguard-go is consistently well behind
-udptunnel; the wireguard-go four-stream number has the widest spread, so a single
-run of it should not be trusted to a few percent.
+All values are Gbit/s at the iperf3 receiver, 3 trials of 5 s each. The raw
+bridge numbers are the ceiling of this topology (tunnels reach roughly a fifth
+of it single-stream and a fifteenth at four streams). Turning GSO on versus off
+is a 2.2–2.4× difference for udptunnel; that ratio is the most reliable number
+here because it comes from the same implementation and topology. The absolute
+values drift between runs of the whole matrix (earlier runs of this same harness
+gave, for example, udptunnel GSO 3.49–3.85 and wireguard-go 2.50–2.65 at one
+stream), so read them as "a few Gbit/s in this loopback setup", not as a precise
+figure. Both tunnels are consistently well below the raw ceiling, which is the
+point of including it: the bridge is not the bottleneck.
 
 > **These numbers are not a security or feature comparison.** udptunnel is
 > faster partly because it does **no encryption**; WireGuard authenticates and
@@ -73,6 +79,7 @@ NIC; this isolates the tunnel datapath from host networking.
 
 | Run                     | Implementation                                    | Crypto |
 | ----------------------- | ------------------------------------------------- | ------ |
+| `raw`                   | no tunnel: bridge traffic, ethernet MTU = tunnel MTU | —    |
 | `udptunnel-gso`         | this repo, GSO/GRO on (the default)               | none   |
 | `udptunnel-nogso`       | this repo, `DisableGsoGro: true`                  | none   |
 | `wireguard-go`          | `golang.zx2c4.com/wireguard`, the userspace impl. | Noise  |
@@ -169,6 +176,119 @@ All values in Gbit/s at the iperf3 receiver.
 | iperf3          | `-t 5 -P {1,4}`, receiver rate, 3 trials                     |
 | CPU pinning     | none                                                         |
 
+### Raw baseline
+
+The `raw` leg runs the same two containers with **no tunnel**: plain bridge
+traffic between the container IPs, with the ethernet MTU set to 1420 so the
+packet size and TCP MSS match the tunnel legs (`MTU` env var in
+`compare.sh`, `SKIP_RAW=1` to skip it).
+
+| Streams | raw median | udptunnel GSO | wireguard-go |
+| ------: | ---------: | ------------: | -----------: |
+|       1 | 19.10 Gbit/s | 3.69 (19% of raw) | 2.81 (15%) |
+|       4 | 57.60 Gbit/s | 3.96 (7% of raw)  | 2.82 (5%)  |
+
+The bridge ceiling is an order of magnitude above both tunnels, in both
+directions of the comparison. Neither tunnel is link-bound in this topology;
+both are bound by userspace forwarding work per packet (syscalls, copies, and
+— for WireGuard — crypto). That is also why the tunnel numbers, not the raw
+number, are the ones that move when GSO or packet size changes.
+
+### Allocations
+
+Measured with `go test -benchmem` (one op is one batch of 64 packets for the
+batch benchmarks, one packet otherwise; medians of 3 runs at 2 s):
+
+| Benchmark | ns/op (median) | B/op | allocs/op | per packet |
+| --------- | -------------: | ---: | --------: | ---------- |
+| `AcceptInboundData` | 42.3 | 0 | 0 | 42 ns |
+| `Filter` (64B and 1420B) | 2.5 | 0 | 0 | 2.5 ns |
+| `ReceiverPackets/Single` | 6.6 | 0 | 0 | 6.6 ns |
+| `ReceiverPackets/GROSplit4` | 110.8 | 0 | 0 | ~28 ns |
+| `Coalesce/GSO/1420` (batch of 64) | 2,610 | 0 | 0 | ~41 ns |
+| `Coalesce/NoGSO/1420` (batch of 64) | 956 | 0 | 0 | ~15 ns |
+| `WriteBatch/GSO/1420` (batch of 64) | 39,072 | 0 | 0 | ~610 ns |
+| `WriteBatch/NoGSO/1420` (batch of 64) | 150,889 | 0 | 0 | ~2,360 ns |
+| `WriteBatch/GSO/64` (batch of 64) | 22,430 | 0 | 0 | ~350 ns |
+| `ParseAuthMessage` (control path) | 70–80 | 16 | 1 | — (per message) |
+
+The datapath is allocation-free in steady state: every hot-path benchmark
+reports **0 B/op, 0 allocs/op**. Buffers, message slices, the GSO arena, and
+the receiver arena are all reused across iterations; the only allocations a
+`-memprofile` of these benchmarks attributes to the datapath are one-time
+setup (auth construction, packet fixtures). The single deliberate allocation
+outside setup is `parseAuthMessage`'s one secret-string copy (16 B, 1 alloc),
+which is the map key consumed immediately on the control path — not the
+datapath — and is what replaced the previous whole-payload `string()` +
+`strings.Split` (N+1 allocations). Reproduce with:
+
+```sh
+go test -run '^$' -bench . -benchtime=2s -count=3 -benchmem ./...
+go test -run '^$' -bench 'BenchmarkWriteBatch/GSO/1420' -benchtime=2s \
+  -memprofile=/tmp/mem.prof ./... && go tool pprof -top -sample_index=alloc_objects /tmp/mem.prof
+```
+
+### Profiling findings
+
+`scripts/bench/profile.sh` boots the tunnel with the daemon's built-in
+`CPUProfile` enabled, saturates it with iperf3 (4 streams, 20 s of load in a
+25 s profile), and prints `go tool pprof -top` for each end. At the measured
+3.86 Gbit/s run:
+
+**Server (receive-heavy), 22.4 s of samples:**
+
+| Function | flat | cumulative |
+| -------- | ---: | ---------: |
+| `Syscall6` (kernel syscalls) | 65.6% | — |
+| `memmove` (copies) | 10.4% | — |
+| `tun.tcpGRO` (device GRO + checksum) | — | 14.3% |
+| `(*udpBatchReceiver).packets` | 0.8% | 9.4% |
+| `(*tunnel).acceptInbound` | 0.5% | 2.2% |
+| `forwardInbound` (total) | — | 75.3% |
+
+**Client (send-heavy), 13.6 s of samples:**
+
+| Function | flat | cumulative |
+| -------- | ---: | ---------: |
+| `Syscall6` (kernel syscalls) | 72.2% | — |
+| `memmove` (copies) | 7.9% | — |
+| `tun.gsoSplit` (TUN read splitting) | — | 10.6% |
+| `(*udpBatchSender).WriteBatch` (total) | — | 45.6% |
+| `(*udpBatchSender).coalesce` | — | 6.6% |
+| `(*gsoCoalescer).pack` | 0.3% | 5.9% |
+
+Reading: roughly two-thirds to three-quarters of CPU is kernel syscall time
+(TUN reads/writes and UDP `sendmmsg`/`recvmmsg`), about a tenth is copying
+(the GSO pack on send and the GRO arena split on receive — both inherent to
+batching with virtio headroom), and the WireGuard TUN library's GRO merging
+and checksum work is roughly a tenth more. udptunnel's own Go logic
+(`acceptInbound`, `coalesce`, filtering, parsing) is a few percent. No
+clear, simple hot-path fix emerged: the remaining costs are the syscall
+count batching already minimizes and the copies batching inherently needs,
+and the obvious micro-alternatives (raw `unix.Sendmmsg` instead of `x/net`'s
+packer, disabling TUN GRO) trade a small pack cost for more syscalls or more
+complexity, which the profile says is the wrong direction. Consistent with
+the owner constraint (simple architecture, no new per-packet work without
+measured benefit), **no hot-path change was made from this profile**;
+`mallocgc` is ~0.4%, corroborating the zero-allocation benchmarks.
+
+### Datapath regression check (control-path hardening)
+
+The auth rate limiter, allocation-light auth parser, and `net.ListenUDP`
+change touch only the control path and the socket bind, but were verified
+against the datapath anyway with `scripts/bench/ab-interleaved.sh`
+(pre-`8988d3b` binary as base, current binary as candidate, alternating per
+trial, 16 paired trials per stream count across two rounds):
+
+| Streams | v1 median | v2 median | paired mean (v2−v1) |
+| ------: | --------: | --------: | ------------------: |
+|       1 | 3.71 | 3.82 | +0.10 Gbit/s |
+|       4 | 3.99 | 3.85 | −0.12 Gbit/s |
+
+The deltas are small, of opposite sign, and within run-to-run noise: no
+measurable datapath regression from the control-path hardening or the socket
+change, as expected since neither lies on the forwarding path.
+
 ## What this does and does not tell you
 
 **Does tell you:**
@@ -198,7 +318,8 @@ From a checkout, with `podman`, a Go toolchain, and internet access from the
 containers:
 
 ```sh
-# Default: 3 trials, 5s each, streams=1 and 4.
+# Default: 3 trials, 5s each, streams=1 and 4. Includes the raw baseline
+# (SKIP_RAW=1 to skip it, MTU=1420 to change the matched MTU).
 scripts/bench/compare.sh
 
 # More trials, longer runs.
@@ -206,6 +327,15 @@ TRIALS=5 DURATION=10 scripts/bench/compare.sh
 
 # Different bridge subnet or image.
 SUBNET=192.168.99.0/24 IMAGE=docker.io/library/debian:stable scripts/bench/compare.sh
+
+# Allocations and per-function cost (no containers needed).
+go test -run '^$' -bench . -benchtime=2s -count=3 -benchmem ./...
+
+# CPU profile under saturating load (prints pprof -top for both ends).
+scripts/bench/profile.sh
+
+# A/B one datapath change, alternating binaries per trial.
+scripts/bench/ab-interleaved.sh BASE_BIN CANDIDATE_BIN
 ```
 
 Output is CSV on stdout:
