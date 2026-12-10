@@ -241,9 +241,13 @@ Three different CPU quantities exist in this document; keep them separate:
    / receiver Gbit/s, computed per trial (medians below). Limits: kernel
    time is counted where the kernel charges it to the cgroup's processes;
    host-side bridge/veth and softirq work not charged to either container
-   cgroup is missed, `podman exec` sampling overhead is excluded, so
-   container cores are a lower bound on total host CPU cost. The wall window
-   includes connection setup/teardown around the 5 s iperf3 duration.
+   cgroup is missed, so container cores are a lower bound on total host CPU
+   cost. The CPU bracket reads (`podman exec` of `cpu.stat`) happen just
+   before and just after the client invocation, so their own small
+   container-side cost falls inside the delta window (and the after-reads
+   fall just outside `trial_wall_s`); the effect is negligible against a
+   ~5 s trial — two short reads per end. The wall window includes
+   connection setup/teardown around the 5 s iperf3 duration.
 3. **Profile split** (below, [Profiling findings](#profiling-findings)):
    the relative function-time share *inside udptunnel*, from an earlier
    profile run. It answers "where does udptunnel's own time go", not "how
