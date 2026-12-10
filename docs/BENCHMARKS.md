@@ -143,23 +143,23 @@ after any loss.
 
 ## Results
 
-### Environment
-
 Raw output is CSV (`implementation,streams,trial,gbits_per_sec`). Medians and
 ranges over 3 trials:
 
-| Implementation      | Streams | Median | Min  | Max  |
-| ------------------- | ------: | -----: | ---: | ---: |
-| `udptunnel-gso`     |       1 | 3.72   | 3.64 | 3.81 |
-| `udptunnel-gso`     |       4 | 4.12   | 3.94 | 4.47 |
-| `udptunnel-nogso`   |       1 | 1.70   | 1.68 | 1.78 |
-| `udptunnel-nogso`   |       4 | 1.81   | 1.81 | 1.87 |
-| `wireguard-go`      |       1 | 2.64   | 2.59 | 3.01 |
-| `wireguard-go`      |       4 | 3.04   | 2.82 | 3.15 |
+| Implementation      | Streams | Median | Min   | Max   |
+| ------------------- | ------: | -----: | ----: | ----: |
+| `raw`               |       1 | 19.10  | 17.00 | 19.80 |
+| `raw`               |       4 | 57.60  | 56.60 | 57.90 |
+| `udptunnel-gso`     |       1 | 3.69   | 3.19  | 3.82  |
+| `udptunnel-gso`     |       4 | 3.96   | 3.94  | 4.15  |
+| `udptunnel-nogso`   |       1 | 1.69   | 1.66  | 1.79  |
+| `udptunnel-nogso`   |       4 | 1.66   | 1.58  | 1.67  |
+| `wireguard-go`      |       1 | 2.81   | 2.53  | 2.98  |
+| `wireguard-go`      |       4 | 2.82   | 2.81  | 2.93  |
 
 All values in Gbit/s at the iperf3 receiver.
 
-### Setup used for these numbers
+### Environment and setup used for these numbers
 
 | Item            | Value                                                        |
 | --------------- | ------------------------------------------------------------ |
