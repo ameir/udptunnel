@@ -33,6 +33,47 @@ quadruples throughput and quarters the CPU cost per bit. The raw bridge
 ceiling (no tunnel) is far above both tunnels, so neither is link-bound;
 both are bound by userspace forwarding work.
 
+### Optional jumbo-frame experiment (lab/LAN only, not the default)
+
+On the same dedicated host, an interleaved paired A/B compared TUN MTU 1420
+against jumbo frames (60 trials: 2 variants × raw/udptunnel-GSO/WireGuard-go
+× P=1/P=4 × 5 paired rounds, fresh boots rotated, 5 s trials, CPU capture).
+The jumbo topology was proven unfragmented before measuring: a 9000-MTU
+bridge verified as `mtu 9000` on both container interfaces, do-not-fragment
+pings at 8932 and 8972 bytes succeeding, and host fragmentation counters
+unchanged through the run (`IpFragCreates` 153728, `IpFragOKs` 76864).
+Udptunnel/raw used TUN/ethernet MTU 8960 (9000 − IP/UDP headroom);
+WireGuard-go used 8940 — at 8960 its extra 32-byte header puts outer
+datagrams at 9020 bytes over a 9000 bridge, which was verified to deliver
+0 bytes to the receiver, so 8940 is its exact no-fragmentation maximum here.
+
+| Streams | Implementation | MTU 1420 median | Jumbo median | Paired ratio (jumbo/1420) | Cores/Gbit/s 1420 → jumbo |
+| ------: | -------------- | --------------: | -----------: | ------------------------: | ------------------------: |
+| 1 | udptunnel (GSO/GRO) | 4.72 | 8.91 | 1.88× (1.88–1.94) | 0.63 → 0.34 |
+| 4 | udptunnel (GSO/GRO) | 4.58 | 8.30 | 1.82× (1.74–1.85) | 0.67 → 0.35 |
+| 1 | WireGuard-go userspace | 4.70 | 7.72 | 1.64× (1.64–1.65) | 1.20 → 0.74 |
+| 4 | WireGuard-go userspace | 4.40 | 7.91 | 1.80× (1.78–1.83) | 1.24 → 0.76 |
+| 1 | Raw network | 21.02 | 23.86 | 1.13× | 0.08 → 0.07 |
+| 4 | Raw network | 69.92 | 86.74 | 1.22× | 0.10 → 0.08 |
+
+Throughput in Gbit/s; ranges: udptunnel jumbo 8.86–8.98 (P=1) and
+8.24–8.35 (P=4), 1420 legs as in the main table. Retransmits were zero at
+P=1 for both tunnel legs; at P=4 udptunnel counted 331–425 (jumbo) vs
+617–934 (1420) while WireGuard-go reported zero. A jumbo profile at
+8.27 Gbit/s showed the same shape with larger copies: `Syscall6` flat
+63.2% server / 73.5% client, `memmove` 13.8% / 8.1%, `tun.tcpGRO`
+cumulative 16.9% (server), `tun.gsoSplit` 13.7% (client). **Verdict: PASS**
+against the stated threshold (median paired ratio ≥1.15× with no round
+below 1.05×, or ≥20% fewer cores/Gbit/s) — both tunnel legs exceeded both
+criteria at both stream counts (ratios 1.64–1.88×, cores/Gbit/s down
+39–48%). This is optional guidance for verified jumbo LAN/lab underlays
+only: keep the 1420 default on 1500-MTU, WAN, and consumer-router paths
+where jumbo packets are likely unsupported (see the MTU caveat in
+[Method and environment](#method-and-environment) and the README `MTU`
+field), and only raise TUN MTU to 8960 when the entire underlay path is
+verified 9000 end-to-end (full-size DF ping succeeds, no fragmentation
+counters moving).
+
 ## Method and environment
 
 - **Topology:** two rootless Podman containers on one dedicated 8-thread

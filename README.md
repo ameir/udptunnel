@@ -265,6 +265,11 @@ field names are ignored rather than rejected, so check the daemon's
   leave it `0`). Values above `1472` are accepted with a warning because they
   fragment on a 1500-byte path; values above `65507` and negative values are
   refused, the former because such a packet cannot fit in one UDP datagram.
+  On a verified 9000-byte end-to-end underlay only (lab/LAN), raising it to
+  `8960` can roughly double throughput at about half the CPU per bit — see
+  `docs/BENCHMARKS.md`. Keep the `1420` default on 1500-MTU, WAN, and
+  consumer-router paths, where jumbo packets are likely unsupported and
+  would fragment or be dropped.
 * `DisableGsoGro`: Optional boolean. Leave it as `false` unless you need to
   disable GSO/GRO offload on the **outer UDP socket** for kernel or environment
   compatibility. The TUN device's own offload path is always enabled.
