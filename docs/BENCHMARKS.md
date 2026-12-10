@@ -20,32 +20,35 @@ udptunnel with GSO/GRO on (the default) is faster than userspace WireGuard at
 both one and four streams, in the same topology. Turning udptunnel's GSO/GRO
 off more than halves its throughput, which matches the README's tuning advice.
 The no-tunnel bridge ceiling in the same setup is far above both (about
-19 Gbit/s single-stream, 58 Gbit/s at four streams), so both tunnels are bound
+18 Gbit/s single-stream, 42 Gbit/s at four streams), so both tunnels are bound
 by userspace forwarding, not by the link. These are loopback-in-containers
 numbers, not WAN numbers; treat the ratios, not the absolute Gbit/s, as the
 result.
 
 | Implementation     | Streams | Median | Range        | vs. wireguard-go (median) |
 | ------------------ | ------: | -----: | ------------ | ------------------------: |
-| `raw` (no tunnel)  |       1 | 19.10  | 17.00 – 19.80 |                       —   |
-| `raw` (no tunnel)  |       4 | 57.60  | 56.60 – 57.90 |                       —   |
-| `udptunnel` (GSO)  |       1 | 3.69   | 3.19 – 3.82  |                     +31%  |
-| `udptunnel` (GSO)  |       4 | 3.96   | 3.94 – 4.15  |                     +40%  |
-| `udptunnel` (noGSO)|       1 | 1.69   | 1.66 – 1.79  |                     −40%  |
-| `udptunnel` (noGSO)|       4 | 1.66   | 1.58 – 1.67  |                     −41%  |
-| `wireguard-go`     |       1 | 2.81   | 2.53 – 2.98  |                       —   |
-| `wireguard-go`     |       4 | 2.82   | 2.81 – 2.93  |                       —   |
+| `raw` (no tunnel)  |       1 | 18.10  | 16.70 – 20.20 |                       —   |
+| `raw` (no tunnel)  |       4 | 42.40  | 33.70 – 55.00 |                       —   |
+| `udptunnel` (GSO)  |       1 | 3.90   | 3.61 – 4.11  |                     +53%  |
+| `udptunnel` (GSO)  |       4 | 3.94   | 3.38 – 4.10  |                     +40%  |
+| `udptunnel` (noGSO)|       1 | 1.62   | 1.58 – 1.70  |                     −36%  |
+| `udptunnel` (noGSO)|       4 | 1.70   | 1.49 – 1.75  |                     −40%  |
+| `wireguard-go`     |       1 | 2.55   | 2.44 – 3.09  |                       —   |
+| `wireguard-go`     |       4 | 2.82   | 2.27 – 2.96  |                       —   |
 
-All values are Gbit/s at the iperf3 receiver, 3 trials of 5 s each. The raw
-bridge numbers are the ceiling of this topology (tunnels reach roughly a fifth
-of it single-stream and a fifteenth at four streams). Turning GSO on versus off
-is a 2.2–2.4× difference for udptunnel; that ratio is the most reliable number
-here because it comes from the same implementation and topology. The absolute
-values drift between runs of the whole matrix (earlier runs of this same harness
-gave, for example, udptunnel GSO 3.49–3.85 and wireguard-go 2.50–2.65 at one
-stream), so read them as "a few Gbit/s in this loopback setup", not as a precise
-figure. Both tunnels are consistently well below the raw ceiling, which is the
-point of including it: the bridge is not the bottleneck.
+All values are Gbit/s at the iperf3 receiver, 5 interleaved trial rounds of
+5 s each (every leg booted fresh per trial, starting leg rotated; see
+[Interleaved paired analysis](#interleaved-paired-analysis)). The raw bridge
+numbers are the ceiling of this topology (tunnels reach roughly a fifth of it
+single-stream and under a tenth at four streams). Turning GSO on versus off is
+a 2.4× difference for udptunnel in the paired rounds; that ratio is the most
+reliable number here because it comes from the same implementation and
+topology. The absolute values drift between runs of the whole matrix (earlier
+runs of this same harness gave, for example, udptunnel GSO 3.49–3.85 and
+wireguard-go 2.50–2.65 at one stream), so read them as "a few Gbit/s in this
+loopback setup", not as a precise figure. Both tunnels are consistently well
+below the raw ceiling, which is the point of including it: the bridge is not
+the bottleneck.
 
 > **These numbers are not a security or feature comparison.** udptunnel is
 > faster partly because it does **no encryption**; WireGuard authenticates and
@@ -85,8 +88,10 @@ NIC; this isolates the tunnel datapath from host networking.
 | `wireguard-go`          | `golang.zx2c4.com/wireguard`, the userspace impl. | Noise  |
 
 Only the tunnel binary and its config differ between runs. The container
-image (`ubuntu:24.04`), the bridge subnet, the TUN MTU (`1420`), the tunnel
-addresses (`10.0.0.1`/`10.0.0.2`) and the `iperf3` parameters are identical.
+image (for the numbers below, `udpt-bench:latest`, built from
+`ubuntu:24.04`; see the environment table), the bridge subnet, the TUN MTU
+(`1420`), the tunnel addresses (`10.0.0.1`/`10.0.0.2`) and the `iperf3`
+parameters are identical.
 
 ### SO_REUSEPORT decision
 
@@ -128,11 +133,22 @@ mostly measure the kernel's crypto and GRO, not this tunnel.
 * Transport: TCP through the tunnel (`iperf3`).
 * Streams: `P=1` and `P=4`, to separate single-flow window effects from
   aggregate forwarding cost.
-* Duration: 5 seconds per trial (3 trials per configuration at the time of
-  writing; set `TRIALS` / `DURATION` to change it).
+* Duration: 5 seconds per trial, 5 trial rounds per configuration for the
+  numbers below (the sequential default is 3 trials; set `TRIALS` /
+  `DURATION` to change it).
 * TUN MTU: 1420 on both ends for every run.
 * No CPU pinning. The containers share the host's 8 vCPUs, so the scheduler
   moves work between cores; that adds run-to-run noise to the absolute numbers.
+* Interleaving: the headline run used `INTERLEAVE=1 TRIALS=5`. For each
+  stream count, each trial round boots every leg fresh (new containers and
+  network) and runs one trial per leg, with the starting leg rotated by
+  trial and stream count, following the `ab-interleaved.sh` pattern. Legs
+  sharing a `(streams, trial)` pair were measured adjacently in time, so
+  host drift cancels in paired deltas/ratios. The older sequential mode
+  (all trials of one leg, then the next) remains the default and confounds
+  leg with drift over time. The profile and allocation runs are single
+  saturating load / microbenchmarks and are not interleaved; there is no
+  leg comparison for drift to confound in them.
 
 ### Measurement
 
@@ -143,21 +159,60 @@ after any loss.
 
 ## Results
 
-Raw output is CSV (`implementation,streams,trial,gbits_per_sec`). Medians and
-ranges over 3 trials:
+Raw output is CSV (`implementation,streams,trial,gbits_per_sec`), in
+interleaved mode with `trial` = round number. Medians and ranges over
+5 rounds:
 
 | Implementation      | Streams | Median | Min   | Max   |
 | ------------------- | ------: | -----: | ----: | ----: |
-| `raw`               |       1 | 19.10  | 17.00 | 19.80 |
-| `raw`               |       4 | 57.60  | 56.60 | 57.90 |
-| `udptunnel-gso`     |       1 | 3.69   | 3.19  | 3.82  |
-| `udptunnel-gso`     |       4 | 3.96   | 3.94  | 4.15  |
-| `udptunnel-nogso`   |       1 | 1.69   | 1.66  | 1.79  |
-| `udptunnel-nogso`   |       4 | 1.66   | 1.58  | 1.67  |
-| `wireguard-go`      |       1 | 2.81   | 2.53  | 2.98  |
-| `wireguard-go`      |       4 | 2.82   | 2.81  | 2.93  |
+| `raw`               |       1 | 18.10  | 16.70 | 20.20 |
+| `raw`               |       4 | 42.40  | 33.70 | 55.00 |
+| `udptunnel-gso`     |       1 | 3.90   | 3.61  | 4.11  |
+| `udptunnel-gso`     |       4 | 3.94   | 3.38  | 4.10  |
+| `udptunnel-nogso`   |       1 | 1.62   | 1.58  | 1.70  |
+| `udptunnel-nogso`   |       4 | 1.70   | 1.49  | 1.75  |
+| `wireguard-go`      |       1 | 2.55   | 2.44  | 3.09  |
+| `wireguard-go`      |       4 | 2.82   | 2.27  | 2.96  |
 
 All values in Gbit/s at the iperf3 receiver.
+
+### Interleaved paired analysis
+
+Per-trial receiver rates (Gbit/s), rounds in measurement order per stream
+count (legs within a round were booted and measured adjacently, starting leg
+rotated):
+
+| Streams | Trial | raw   | udptunnel-gso | udptunnel-nogso | wireguard-go |
+| ------: | ----: | ----: | ------------: | --------------: | -----------: |
+|       1 |     1 | 19.40 |          3.90 |            1.62 |         3.09 |
+|       1 |     2 | 16.70 |          3.61 |            1.69 |         2.71 |
+|       1 |     3 | 18.10 |          3.75 |            1.58 |         2.51 |
+|       1 |     4 | 20.20 |          4.11 |            1.70 |         2.55 |
+|       1 |     5 | 17.10 |          3.98 |            1.62 |         2.44 |
+|       4 |     1 | 52.10 |          3.94 |            1.75 |         2.96 |
+|       4 |     2 | 55.00 |          4.10 |            1.70 |         2.65 |
+|       4 |     3 | 33.70 |          3.38 |            1.51 |         2.84 |
+|       4 |     4 | 39.80 |          4.05 |            1.70 |         2.82 |
+|       4 |     5 | 42.40 |          3.78 |            1.49 |         2.27 |
+
+Paired within each round (same streams+trial):
+
+| Comparison | Streams | Paired Δ (Gbit/s), mean [range] | Paired ratio, median [range] |
+| ---------- | ------: | ------------------------------: | ---------------------------: |
+| GSO − wireguard-go | 1 | +1.21 [+0.81, +1.56] | 1.49× [1.26, 1.63] |
+| GSO − wireguard-go | 4 | +1.14 [+0.54, +1.51] | 1.44× [1.19, 1.67] |
+| GSO − no-GSO | 1 | +2.23 [+1.92, +2.41] | 2.41× [2.14, 2.46] |
+| GSO − no-GSO | 4 | +2.22 [+1.87, +2.40] | 2.38× [2.24, 2.54] |
+| no-GSO − wireguard-go | 1 | −1.02 [−1.47, −0.82] | 0.63× [0.52, 0.67] |
+| no-GSO − wireguard-go | 4 | −1.08 [−1.33, −0.78] | 0.60× [0.53, 0.66] |
+
+Plainly: the differences exceed the interleaved noise. udptunnel-GSO beat
+wireguard-go in all 10 paired rounds (every delta positive, smallest ratio
+1.19×), no-GSO lost to wireguard-go in all 10, and the GSO/no-GSO ratio was
+2.1–2.5× in every round. No paired comparison crosses zero or 1.0×. Host
+drift is visible in the raw P=4 leg (33.7–55.0 Gbit/s) and in the coincident
+dip of all legs in some rounds, which is exactly why the paired numbers, not
+the raw medians across separate blocks of time, are the headline result.
 
 ### Environment and setup used for these numbers
 
@@ -168,12 +223,12 @@ All values in Gbit/s at the iperf3 receiver.
 | CPU             | AMD EPYC 7K62 48-Core (8 vCPUs visible to the containers)   |
 | Go toolchain    | `go1.27.0 linux/amd64`                                       |
 | Container tool  | `podman 6.2.1` (rootless)                                    |
-| Image           | `docker.io/library/ubuntu:24.04`                             |
-| udptunnel rev   | `8988d3b` datapath code (branch `ameir/release-readiness`)  |
+| Image           | `udpt-bench:latest` (locally built from `docker.io/library/ubuntu:24.04` with iproute2/iputils-ping/iperf3 3.16 preinstalled, the `profile.sh` pattern; boot scripts still apt-install the same packages) |
+| udptunnel rev   | `ad8910b` measured tree (branch `ameir/release-readiness`); datapath Go code is unchanged since `8988d3b` apart from comments — every later commit up to the measured tree is docs/scripts/CI/benchmark tests only (verified with `git diff 8988d3b..ad8910b -- '*.go'` outside test files: comments only), and the commit adding this document's numbers touches only this file |
 | wireguard-go    | `v0.0.0-20261024220952-b3bc704ef0ee` (v0.0.20250522)         |
 | TUN MTU         | 1420                                                         |
 | Socket buffers  | 4 MiB request granted (`net.core.{r,w}mem_max` = 4 MiB)      |
-| iperf3          | `-t 5 -P {1,4}`, receiver rate, 3 trials                     |
+| iperf3          | `-t 5 -P {1,4}`, receiver rate, 5 interleaved rounds         |
 | CPU pinning     | none                                                         |
 
 ### Raw baseline
@@ -185,8 +240,8 @@ packet size and TCP MSS match the tunnel legs (`MTU` env var in
 
 | Streams | raw median | udptunnel GSO | wireguard-go |
 | ------: | ---------: | ------------: | -----------: |
-|       1 | 19.10 Gbit/s | 3.69 (19% of raw) | 2.81 (15%) |
-|       4 | 57.60 Gbit/s | 3.96 (7% of raw)  | 2.82 (5%)  |
+|       1 | 18.10 Gbit/s | 3.90 (22% of raw) | 2.55 (14%) |
+|       4 | 42.40 Gbit/s | 3.94 (9% of raw)  | 2.82 (7%)  |
 
 The bridge ceiling is an order of magnitude above both tunnels, in both
 directions of the comparison. Neither tunnel is link-bound in this topology;
@@ -197,20 +252,23 @@ number, are the ones that move when GSO or packet size changes.
 ### Allocations
 
 Measured with `go test -benchmem` (one op is one batch of 64 packets for the
-batch benchmarks, one packet otherwise; medians of 3 runs at 2 s):
+batch benchmarks, one packet otherwise; medians of 3 runs at 2 s, 179 s total,
+PASS). This is a microbenchmark spot-check, not an interleaved leg comparison:
 
 | Benchmark | ns/op (median) | B/op | allocs/op | per packet |
 | --------- | -------------: | ---: | --------: | ---------- |
-| `AcceptInboundData` | 42.3 | 0 | 0 | 42 ns |
-| `Filter` (64B and 1420B) | 2.5 | 0 | 0 | 2.5 ns |
-| `ReceiverPackets/Single` | 6.6 | 0 | 0 | 6.6 ns |
-| `ReceiverPackets/GROSplit4` | 110.8 | 0 | 0 | ~28 ns |
-| `Coalesce/GSO/1420` (batch of 64) | 2,610 | 0 | 0 | ~41 ns |
-| `Coalesce/NoGSO/1420` (batch of 64) | 956 | 0 | 0 | ~15 ns |
-| `WriteBatch/GSO/1420` (batch of 64) | 39,072 | 0 | 0 | ~610 ns |
-| `WriteBatch/NoGSO/1420` (batch of 64) | 150,889 | 0 | 0 | ~2,360 ns |
-| `WriteBatch/GSO/64` (batch of 64) | 22,430 | 0 | 0 | ~350 ns |
-| `ParseAuthMessage` (control path) | 70–80 | 16 | 1 | — (per message) |
+| `AcceptInboundData` | 42.5 | 0 | 0 | 42 ns |
+| `AcceptInboundForgedSource` | 45.3 | 0 | 0 | 45 ns |
+| `AcceptInboundUnregistered` | 37.3 | 0 | 0 | 37 ns |
+| `Filter` (64B and 1420B) | 2.6 / 2.5 | 0 | 0 | ~2.5 ns |
+| `ReceiverPackets/Single` | 6.9 | 0 | 0 | 6.9 ns |
+| `ReceiverPackets/GROSplit4` | 114.8 | 0 | 0 | ~29 ns |
+| `Coalesce/GSO/1420` (batch of 64) | 2,632 | 0 | 0 | ~41 ns |
+| `Coalesce/NoGSO/1420` (batch of 64) | 947 | 0 | 0 | ~15 ns |
+| `WriteBatch/GSO/1420` (batch of 64) | 37,492 | 0 | 0 | ~586 ns |
+| `WriteBatch/NoGSO/1420` (batch of 64) | 149,380 | 0 | 0 | ~2,334 ns |
+| `WriteBatch/GSO/64` (batch of 64) | 21,615 | 0 | 0 | ~338 ns |
+| `ParseAuthMessage` (control path) | 72–79 | 16 | 1 | — (per message) |
 
 The datapath is allocation-free in steady state: every hot-path benchmark
 reports **0 B/op, 0 allocs/op**. Buffers, message slices, the GSO arena, and
@@ -230,47 +288,60 @@ go test -run '^$' -bench 'BenchmarkWriteBatch/GSO/1420' -benchtime=2s \
 
 ### Profiling findings
 
-`scripts/bench/profile.sh` boots the tunnel with the daemon's built-in
+`scripts/bench/profile.sh` boots udptunnel with the daemon's built-in
 `CPUProfile` enabled, saturates it with iperf3 (4 streams, 20 s of load in a
-25 s profile), and prints `go tool pprof -top` for each end. At the measured
-3.86 Gbit/s run:
+25 s profile, TUN MTU 1420 / GSO on), and prints `go tool pprof -top` for
+each end. It profiles udptunnel only — the harness has no WireGuard
+CPU-profile support, so WireGuard's crypto share was **not** measured in
+this pass. At the measured 3.53 Gbit/s run:
 
-**Server (receive-heavy), 22.4 s of samples:**
+**Server (receive-heavy), 21.68 s of samples:**
 
 | Function | flat | cumulative |
 | -------- | ---: | ---------: |
-| `Syscall6` (kernel syscalls) | 65.6% | — |
-| `memmove` (copies) | 10.4% | — |
-| `tun.tcpGRO` (device GRO + checksum) | — | 14.3% |
-| `(*udpBatchReceiver).packets` | 0.8% | 9.4% |
-| `(*tunnel).acceptInbound` | 0.5% | 2.2% |
+| `Syscall6` (kernel syscalls) | 64.6% | — |
+| `memmove` (copies) | 11.0% | — |
+| `memclrNoHeapPointers` | 3.3% | — |
+| `tun.tcpGRO` (device GRO + checksum) | — | 14.9% |
+| `(*udpBatchReceiver).packets` | 1.1% | 10.3% |
+| `(*tunnel).acceptInbound` | 0.3% | 1.7% |
 | `forwardInbound` (total) | — | 75.3% |
 
-**Client (send-heavy), 13.6 s of samples:**
+**Client (send-heavy), 13.52 s of samples:**
 
 | Function | flat | cumulative |
 | -------- | ---: | ---------: |
-| `Syscall6` (kernel syscalls) | 72.2% | — |
-| `memmove` (copies) | 7.9% | — |
-| `tun.gsoSplit` (TUN read splitting) | — | 10.6% |
-| `(*udpBatchSender).WriteBatch` (total) | — | 45.6% |
-| `(*udpBatchSender).coalesce` | — | 6.6% |
-| `(*gsoCoalescer).pack` | 0.3% | 5.9% |
+| `Syscall6` (kernel syscalls) | 69.5% | — |
+| `memmove` (copies) | 9.3% | — |
+| `tun.gsoSplit` (TUN read splitting) | — | 12.5% |
+| `(*udpBatchSender).WriteBatch` (total) | — | 46.4% |
+| `(*udpBatchSender).coalesce` | 0.3% | 8.4% |
+| `(*gsoCoalescer).pack` | 1.0% | 7.9% |
 
 Reading: roughly two-thirds to three-quarters of CPU is kernel syscall time
 (TUN reads/writes and UDP `sendmmsg`/`recvmmsg`), about a tenth is copying
 (the GSO pack on send and the GRO arena split on receive — both inherent to
 batching with virtio headroom), and the WireGuard TUN library's GRO merging
-and checksum work is roughly a tenth more. udptunnel's own Go logic
-(`acceptInbound`, `coalesce`, filtering, parsing) is a few percent. No
-clear, simple hot-path fix emerged: the remaining costs are the syscall
-count batching already minimizes and the copies batching inherently needs,
-and the obvious micro-alternatives (raw `unix.Sendmmsg` instead of `x/net`'s
-packer, disabling TUN GRO) trade a small pack cost for more syscalls or more
-complexity, which the profile says is the wrong direction. Consistent with
-the owner constraint (simple architecture, no new per-packet work without
-measured benefit), **no hot-path change was made from this profile**;
-`mallocgc` is ~0.4%, corroborating the zero-allocation benchmarks.
+and checksum work is roughly a tenth to an eighth more (`tcpGRO`/`gsoSplit`
+cumulative, checksums included). udptunnel's own Go logic is ~2% flat at
+each end (`packets` 1.1% + `acceptInbound` 0.3% server-side; `pack` 1.0% +
+`coalesce` 0.3% client-side; the larger cumulative figures for its entry
+points are the syscalls/copies/TUN-library work underneath them).
+`mallocgc` cumulative is 0.09% server / 0.07% client, corroborating the
+zero-allocation benchmarks.
+
+**Improvements verdict: none warranted in udptunnel's own code, and no
+code was changed.** The profile again shows the hot path is kernel/TUN-
+library bound, not bound by udptunnel logic: there is no simple, hot-path-
+safe fix in udptunnel's own functions to make. The remaining costs are the
+syscall count batching already minimizes and the copies batching inherently
+needs, and the obvious micro-alternatives (raw `unix.Sendmmsg` instead of
+`x/net`'s packer, disabling TUN GRO) trade a small pack cost for more
+syscalls or more complexity — the wrong direction per this profile, and
+exactly what the owner constraint ("simple architecture; no optimization
+without measured benefit") rules out. Any future candidate would need an
+interleaved A/B win beyond noise before landing; nothing here clears the
+bar for even proposing one.
 
 ### Datapath regression check (control-path hardening)
 
@@ -319,9 +390,16 @@ From a checkout, with `podman`, a Go toolchain, and internet access from the
 containers:
 
 ```sh
-# Default: 3 trials, 5s each, streams=1 and 4. Includes the raw baseline
-# (SKIP_RAW=1 to skip it, MTU=1420 to change the matched MTU).
+# Default (sequential): 3 trials, 5s each, streams=1 and 4. Includes the
+# raw baseline (SKIP_RAW=1 to skip it, MTU=1420 to change the matched MTU).
 scripts/bench/compare.sh
+
+# Recommended for headline numbers: interleaved rounds (fresh boot per leg
+# per trial, starting leg rotated, legs paired by trial round). This is how
+# the numbers above were measured (with IMAGE=udpt-bench:latest, a local
+# ubuntu:24.04-derived image with iproute2/iperf3 preinstalled, to keep the
+# 40 boots fast; the default ubuntu:24.04 image also works).
+INTERLEAVE=1 TRIALS=5 DURATION=5 IMAGE=udpt-bench:latest scripts/bench/compare.sh
 
 # More trials, longer runs.
 TRIALS=5 DURATION=10 scripts/bench/compare.sh
@@ -363,3 +441,12 @@ fails loudly rather than reporting numbers.
   (see the results header) and `CGO_ENABLED=0`.
 * iperf3 reports the receiver rate; sender-side rates were consistently within
   a few percent and are omitted.
+* WireGuard was profiled for throughput only: `profile.sh` profiles
+  udptunnel (its built-in `CPUProfile`), so no WireGuard crypto-time split
+  is claimed.
+* Two earlier interleaved attempts this pass aborted at P=4 trial 2 on the
+  raw leg (exit 127: the server's `iperf3` was not yet installed when the
+  trial started — a readiness race in `wait_raw`, which only pinged). The
+  harness now waits for `iperf3`/`ip` on both raw-leg containers, the
+  partial CSVs were discarded unused, and the tables above are from the
+  subsequent clean, complete 40-trial run.
