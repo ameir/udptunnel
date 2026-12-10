@@ -21,7 +21,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/libp2p/go-reuseport"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
@@ -320,12 +319,17 @@ func (t *tunnel) run(ctx context.Context) {
 	if err != nil {
 		t.log.Fatalf("error resolving address: %v", err)
 	}
-	lp, err := reuseport.ListenPacket("udp4", laddr.String())
+	// Bind a plain UDP socket rather than one with SO_REUSEPORT. udptunnel owns
+	// exactly one socket per port, and SO_REUSEPORT would let a second instance
+	// bind the same port silently and split traffic between the two instead of
+	// failing with "address already in use". For a single-socket daemon, loud
+	// startup failure is the safer guarantee; see docs/BENCHMARKS.md for the A/B
+	// measurement showing no throughput cost to dropping it.
+	sock, err := net.ListenUDP("udp4", laddr)
 	if err != nil {
 		t.log.Fatalf("error listening on socket: %v", err)
 	}
-	defer lp.Close()
-	sock := lp.(*net.UDPConn)
+	defer sock.Close()
 	if err := sock.SetReadBuffer(4 << 20); err != nil {
 		t.log.Printf("failed to set read buffer size: %v", err)
 	}
@@ -990,7 +994,26 @@ func (t *tunnel) lookupSession(raddr *net.UDPAddr) *clientSession {
 // the address assigned to its secret. It runs on the inbound goroutine, so
 // it must not block: the reply is a single datagram on the same socket, and any
 // work that can block (applying an address) is handed to the control goroutine.
+//
+// This is reachable by any host that can send a datagram, before any session
+// exists, so it is the part of the server most exposed to abuse:
+//
+//   - A per-source token bucket (authLimiter) caps how many auth messages one
+//     address can make the server parse and answer per second, bounding both
+//     CPU/alloc cost and reflected reply volume.
+//   - A request for an unknown secret is dropped silently rather than answered
+//     with deny|. A reply of any kind would confirm to a spoofer whether a
+//     guessed secret is in the allow-list, and would be a reflector; silence
+//     reveals nothing. The periodic drop report still counts denials.
+//   - A challenge is only sent when a valid secret is presented, so the
+//     reflector amplification is gated behind knowing a secret.
 func (t *tunnel) handleAuthRequest(payload []byte, raddr *net.UDPAddr) {
+	if !t.auth.allow(raddr.AddrPort(), time.Now()) {
+		// Over the per-source budget: drop before parsing, so a flood costs a
+		// map lookup and a token test, not a parse and a reply.
+		t.drops.control.Add(1)
+		return
+	}
 	secret, nonce, token, ok := parseAuthMessage(payload)
 	if !ok {
 		t.drops.control.Add(1)
@@ -999,11 +1022,10 @@ func (t *tunnel) handleAuthRequest(payload []byte, raddr *net.UDPAddr) {
 
 	ip, status := t.auth.assign(secret)
 	if status != assignOK {
-		// Not logged per event: an unauthenticated peer controls how often this
-		// is reached, and the periodic drop report makes a sustained attack
-		// visible without letting it drive log volume.
+		// Silent drop: answering would leak allow-list membership and turn the
+		// server into a reflector. The counter still makes a sustained attack
+		// visible without logging per event.
 		t.drops.denied.Add(1)
-		t.reply(raddr, denyPrefix+nonce+"|"+status.String())
 		return
 	}
 
@@ -1013,15 +1035,15 @@ func (t *tunnel) handleAuthRequest(payload []byte, raddr *net.UDPAddr) {
 	// address while keeping steady-state heartbeats single-RTT.
 	if !t.sessionMatches(raddr, secret) {
 		now := time.Now()
-		if token == "" || !t.auth.verifyChallenge(secret, raddr.AddrPort(), token, now) {
-			t.reply(raddr, challengePrefix+nonce+"|"+t.auth.challengeToken(secret, raddr.AddrPort(), now))
+		if len(token) == 0 || !t.auth.verifyChallenge(secret, raddr.AddrPort(), string(token), now) {
+			t.reply(raddr, challengePrefix+string(nonce)+"|"+t.auth.challengeToken(secret, raddr.AddrPort(), now))
 			return
 		}
 	}
 
 	assigned := t.auth.prefix(ip)
 	t.registerAuthenticatedClient(secret, netip.AddrFrom4(ip).String(), raddr)
-	t.reply(raddr, assignPrefix+nonce+"|"+assigned.String())
+	t.reply(raddr, assignPrefix+string(nonce)+"|"+assigned.String())
 }
 
 func (t *tunnel) sessionMatches(raddr *net.UDPAddr, secret string) bool {

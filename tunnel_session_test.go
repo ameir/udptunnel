@@ -532,11 +532,17 @@ func TestHandleAuthRequestRequiresProofOfReceipt(t *testing.T) {
 		t.Fatalf("tunnelIPtoClient = %s, want %s", got, addrB)
 	}
 
-	// 6. Unknown secret returns deny echoing the client's nonce.
-	tun.handleAuthRequest([]byte("auth|mallory|n4"), addrB)
-	denyNonce, reason, ok := parseDenyMessage(readReply(peerB))
-	if !ok || denyNonce != "n4" || reason != "unknown secret" {
-		t.Fatalf("unexpected deny reply: nonce=%q reason=%q ok=%v", denyNonce, reason, ok)
+	// 6. An unknown secret is dropped silently: no reply at all, so the server
+	//    does not confirm allow-list membership to a spoofer. The drop counter
+	//    still records it.
+	before := tun.drops.denied.Load()
+	tun.handleAuthRequest([]byte("auth|mallory:pass|n4"), addrB)
+	_ = peerB.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if n, _, err := peerB.ReadFromUDP(make([]byte, 512)); err == nil {
+		t.Fatalf("unknown secret got a %d-byte reply, want silence (reflection/leak)", n)
+	}
+	if got := tun.drops.denied.Load(); got != before+1 {
+		t.Fatalf("denied counter = %d, want %d", got, before+1)
 	}
 }
 
@@ -574,5 +580,109 @@ func TestClientRejectsForgedControlNonces(t *testing.T) {
 		}
 	default:
 		t.Fatal("denial with matching nonce was dropped")
+	}
+}
+
+// TestAuthRateLimiterCapsPerSource verifies that one source can spend its burst
+// and no more until tokens refill, and that a different source is unaffected.
+func TestAuthRateLimiterCapsPerSource(t *testing.T) {
+	tun := newTestServerTunnel(t, aliceSecret)
+	src := netip.MustParseAddrPort("192.0.2.10:10000")
+	other := netip.MustParseAddrPort("192.0.2.11:10000")
+	now := time.Unix(1700000000, 0)
+
+	for i := 0; i < authBurst; i++ {
+		if !tun.auth.allow(src, now) {
+			t.Fatalf("message %d within the burst was dropped", i)
+		}
+	}
+	if tun.auth.allow(src, now) {
+		t.Fatal("message past the burst was allowed")
+	}
+	// A different source has its own bucket.
+	if !tun.auth.allow(other, now) {
+		t.Fatal("second source was limited by the first source's bucket")
+	}
+	// After a full refill window the first source can send its burst again.
+	later := now.Add(authRefillWindow)
+	if !tun.auth.allow(src, later) {
+		t.Fatal("source was still limited after a full refill window")
+	}
+}
+
+// TestAuthRateLimiterSweepsIdleBuckets verifies idle buckets are forgotten, so
+// cycling source addresses cannot grow the map without bound.
+func TestAuthRateLimiterSweepsIdleBuckets(t *testing.T) {
+	tun := newTestServerTunnel(t, aliceSecret)
+	now := time.Unix(1700000000, 0)
+	for i := 0; i < 100; i++ {
+		tun.auth.allow(netip.AddrPortFrom(netip.MustParseAddr("192.0.2.10"), uint16(1000+i)), now)
+	}
+	if n := len(tun.auth.authLimit); n == 0 {
+		t.Fatal("buckets were not recorded")
+	}
+	// A sweep well past the refill window should empty the map.
+	tun.auth.allow(netip.MustParseAddrPort("192.0.2.99:1"), now.Add(2*authRefillWindow+authLimitSweep))
+	if n := len(tun.auth.authLimit); n > 1 {
+		t.Fatalf("idle buckets were not swept: %d remain", n)
+	}
+}
+
+// TestAuthRateLimitDropsFloodBeforeReply checks the end-to-end effect: a source
+// that floods auth| gets no replies once over budget, while the drop counter
+// climbs.
+func TestAuthRateLimitDropsFloodBeforeReply(t *testing.T) {
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer srvConn.Close()
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP peer: %v", err)
+	}
+	defer peer.Close()
+
+	tun := newTestServerTunnel(t, aliceSecret)
+	tun.ctx = context.Background()
+	tun.replyTo = srvConn
+	addr := peer.LocalAddr().(*net.UDPAddr)
+
+	// Send more than the burst as fast as possible. The limiter uses real time,
+	// so within the same instant only authBurst replies can be produced.
+	for i := 0; i < authBurst+20; i++ {
+		tun.handleAuthRequest([]byte("auth|alice:pass|n"), addr)
+	}
+	// Drain everything the server queued on our socket.
+	got := 0
+	_ = peer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	for {
+		if _, _, err := peer.ReadFromUDP(make([]byte, 512)); err != nil {
+			break
+		}
+		got++
+	}
+	if got > authBurst {
+		t.Fatalf("got %d replies for a flood, want at most the burst %d", got, authBurst)
+	}
+	if tun.drops.control.Load() == 0 {
+		t.Fatal("rate-limited requests were not counted")
+	}
+}
+
+// TestParseAuthMessageAllocationFree asserts the inbound parser does not allocate
+// beyond the single secret copy, which is the whole point of not using
+// strings.Split on the raw datagram.
+func TestParseAuthMessageAllocationFree(t *testing.T) {
+	payload := []byte("auth|alice:hunter2|nonce123|token456")
+	allocs := testing.AllocsPerRun(1000, func() {
+		if _, _, _, ok := parseAuthMessage(payload); !ok {
+			t.Fatal("failed to parse")
+		}
+	})
+	// Exactly one allocation: the secret string used as a map key. Nonce and
+	// token are subslices.
+	if allocs > 1 {
+		t.Fatalf("parseAuthMessage allocates %v times per call, want <= 1", allocs)
 	}
 }

@@ -513,7 +513,7 @@ func TestParseAuthMessage(t *testing.T) {
 		{"ping|10.0.0.2", "", "", "", false},
 	} {
 		secret, nonce, token, ok := parseAuthMessage([]byte(tt.in))
-		if secret != tt.secret || nonce != tt.nonce || token != tt.token || ok != tt.ok {
+		if secret != tt.secret || string(nonce) != tt.nonce || string(token) != tt.token || ok != tt.ok {
 			t.Errorf("parseAuthMessage(%q) = (%q, %q, %q, %v), want (%q, %q, %q, %v)",
 				tt.in, secret, nonce, token, ok, tt.secret, tt.nonce, tt.token, tt.ok)
 		}

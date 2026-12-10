@@ -142,6 +142,13 @@ type serverAuth struct {
 	serverIP     [4]byte
 	first        [4]byte
 	last         [4]byte
+
+	// authLimit is a per-source token bucket for the unauthenticated auth|
+	// path. It bounds how often one source address can make the server parse
+	// and answer an auth message, which caps CPU/alloc cost and reflected
+	// reply volume from a spoofed or abusive peer. Guarded by mu.
+	authLimit map[netip.Addr]authBucket
+	lastSweep time.Time
 }
 
 func newServerAuth(allowed []string, network netip.Prefix, serverIP [4]byte) (*serverAuth, error) {
@@ -167,6 +174,7 @@ func newServerAuth(allowed []string, network netip.Prefix, serverIP [4]byte) (*s
 		secretToIP:   make(map[string][4]byte),
 		ipToSecret:   make(map[[4]byte]string),
 		secretToAddr: make(map[string]netip.AddrPort),
+		authLimit:    make(map[netip.Addr]authBucket),
 		network:      network,
 		serverIP:     serverIP,
 	}
@@ -192,6 +200,76 @@ func newServerAuth(allowed []string, network netip.Prefix, serverIP [4]byte) (*s
 
 // assign returns the address for secret, allocating the lowest free one if the
 // secret has none yet. A repeat request always returns the same address,
+// authBucket is one source address's token bucket for the auth| path. Tokens
+// refill continuously at authBurst/authRefillWindow per second, capped at
+// authBurst, so a well-behaved client (a few heartbeats a second at most) is
+// never limited but a flood is dropped.
+type authBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+const (
+	// authBurst is the most auth messages one source may send in an instant.
+	// A client heartbeats every 30s by default (60s max), so even a burst of
+	// retries fits well under this.
+	authBurst = 10
+	// authRefillWindow is the time over which authBurst tokens are restored.
+	// A sustained source can therefore average authBurst/authRefillWindow
+	// messages per second (2/s here).
+	authRefillWindow = 5 * time.Second
+	// authLimitSweep is how often idle buckets are forgotten, so an attacker
+	// cycling source addresses cannot grow the map without bound.
+	authLimitSweep = time.Minute
+)
+
+// allow reports whether addr may send another auth message now, refilling and
+// consuming one token. It is the per-source rate limit for the unauthenticated
+// control path. Callers pass the current time so tests are deterministic.
+func (a *serverAuth) allow(addr netip.AddrPort, now time.Time) bool {
+	src := addr.Addr().Unmap()
+	if !src.IsValid() {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.lastSweep.IsZero() || now.Sub(a.lastSweep) >= authLimitSweep {
+		a.sweepLocked(now)
+		a.lastSweep = now
+	}
+
+	b := a.authLimit[src]
+	if b.last.IsZero() {
+		b.tokens = authBurst
+	} else {
+		rate := float64(authBurst) / authRefillWindow.Seconds()
+		b.tokens += now.Sub(b.last).Seconds() * rate
+		if b.tokens > authBurst {
+			b.tokens = authBurst
+		}
+	}
+	b.last = now
+	if b.tokens < 1 {
+		a.authLimit[src] = b
+		return false
+	}
+	b.tokens--
+	a.authLimit[src] = b
+	return true
+}
+
+// sweepLocked drops buckets that have refilled completely, since they are
+// indistinguishable from a never-seen source. It must be called with mu held.
+func (a *serverAuth) sweepLocked(now time.Time) {
+	for src, b := range a.authLimit {
+		rate := float64(authBurst) / authRefillWindow.Seconds()
+		if b.tokens+now.Sub(b.last).Seconds()*rate >= authBurst {
+			delete(a.authLimit, src)
+		}
+	}
+}
+
 // which is what keeps a client's address stable across reconnects.
 //
 // The pool is only freed when the server restarts, so every allowed secret
@@ -356,25 +434,59 @@ func (a *serverAuth) challengeMAC(secret string, addr netip.AddrPort, exp int64)
 
 // parseAuthMessage extracts the secret, client nonce, and optional challenge
 // token from "auth|<secret>|<nonce>" or "auth|<secret>|<nonce>|<token>".
-func parseAuthMessage(payload []byte) (secret, nonce, token string, ok bool) {
+//
+// It runs on the unauthenticated inbound path, before any session exists, so the
+// secret and token are returned as subslices of the datagram rather than copied:
+// no strings.Split and no string() conversion of the payload. A single manual
+// scan is used because a secret (user:pass) may contain ':' but never '|', and
+// the nonce and token are '|'-free. The caller must not retain the returned
+// slices beyond the datagram; the accepted path copies the secret when it stores
+// it in a session.
+func parseAuthMessage(payload []byte) (secret string, nonce, token []byte, ok bool) {
 	if !hasPrefix(payload, authPrefix) {
-		return "", "", "", false
+		return "", nil, nil, false
 	}
-	parts := strings.Split(string(payload[len(authPrefix):]), "|")
-	switch len(parts) {
-	case 2:
-		if parts[0] == "" || parts[1] == "" {
-			return "", "", "", false
-		}
-		return parts[0], parts[1], "", true
-	case 3:
-		if parts[0] == "" || parts[1] == "" || parts[2] == "" {
-			return "", "", "", false
-		}
-		return parts[0], parts[1], parts[2], true
-	default:
-		return "", "", "", false
+	rest := payload[len(authPrefix):]
+
+	// Field 1: secret, up to the first '|'.
+	i := indexByte(rest, '|')
+	if i <= 0 {
+		return "", nil, nil, false
 	}
+	secret = string(rest[:i]) // one copy, consumed as a map key on this path
+	rest = rest[i+1:]
+
+	// Field 2: nonce, up to the next '|' or end of datagram.
+	if len(rest) == 0 {
+		return "", nil, nil, false
+	}
+	i = indexByte(rest, '|')
+	if i < 0 {
+		// Two fields: auth|<secret>|<nonce>.
+		return secret, rest, nil, true
+	}
+	if i == 0 {
+		return "", nil, nil, false
+	}
+	nonce = rest[:i]
+	rest = rest[i+1:]
+
+	// Field 3: token, which may not contain another '|'.
+	if len(rest) == 0 || indexByte(rest, '|') >= 0 {
+		return "", nil, nil, false
+	}
+	return secret, nonce, rest, true
+}
+
+// indexByte returns the index of the first c in b, or -1. It is the byte analog
+// of strings.IndexByte so the parser does not need to convert or copy b.
+func indexByte(b []byte, c byte) int {
+	for i := 0; i < len(b); i++ {
+		if b[i] == c {
+			return i
+		}
+	}
+	return -1
 }
 
 // parseChallengeMessage extracts the nonce and token from
