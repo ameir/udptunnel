@@ -21,11 +21,11 @@
 //
 // Example server config:
 //
-//	{"TunnelAddress": "10.0.0.1", "TunnelNetwork": "10.0.0.0/24", "Server": ":8000", "AllowedClients": ["alice-secret"]}
+//	{"TunnelAddress": "10.0.0.1", "TunnelNetwork": "10.0.0.0/24", "Server": ":8000", "AllowedClients": ["alice:hunter2"]}
 //
 // Example client config:
 //
-//	{"Server": "example.com:8000", "Secret": "alice-secret"}
+//	{"Server": "example.com:8000", "Secret": "alice:hunter2"}
 //
 // The server assigns each authenticated client an address from TunnelNetwork
 // and remembers it for as long as it runs, so a client does not configure its
@@ -179,10 +179,18 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 	logger = log.New(io.MultiWriter(os.Stderr, &logBuf), "", log.Ldate|log.Ltime|log.Lshortfile)
 
 	// Include the binary identity in startup logs so deployments can confirm
-	// exactly which executable and config were used.
+	// exactly which executable and config were used. os.Executable resolves the
+	// real path even when started by a bare name from $PATH, and hashing is
+	// best-effort: a failure leaves the hash empty rather than blocking startup.
 	var hash string
-	if b, _ := os.ReadFile(os.Args[0]); len(b) > 0 {
-		hash = fmt.Sprintf("%x", sha256.Sum256(b))
+	if exe, err := os.Executable(); err == nil {
+		if f, err := os.Open(exe); err == nil {
+			h := sha256.New()
+			if _, err := io.Copy(h, f); err == nil {
+				hash = fmt.Sprintf("%x", h.Sum(nil))
+			}
+			f.Close()
+		}
 	}
 
 	// Load configuration file.
@@ -343,6 +351,9 @@ func planConfig(config *TunnelConfig) (configPlan, error) {
 		}
 		plan.beatInterval = beatInterval
 	}
+	if config.MTU < 0 {
+		return configPlan{}, fmt.Errorf("MTU %d is negative; omit it for the default (%d)", config.MTU, defaultTunnelMTU)
+	}
 	if config.MTU > maxTunnelMTU {
 		return configPlan{}, fmt.Errorf("MTU %d is larger than %d, the largest IP packet that fits in one UDP datagram", config.MTU, maxTunnelMTU)
 	}
@@ -406,9 +417,15 @@ func valueOrUnknown(s string) string {
 }
 
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
+		v, rev := buildInfo()
+		fmt.Printf("udptunnel %s (%s)\n", v, rev)
+		return
+	}
 	if len(os.Args) != 2 {
 		fmt.Fprintf(os.Stderr, "Usage:\n")
 		fmt.Fprintf(os.Stderr, "\t%s CONFIG_PATH\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "\t%s -version\n", os.Args[0])
 		os.Exit(1)
 	}
 	tunn, logger, closer := loadConfig(os.Args[1])
