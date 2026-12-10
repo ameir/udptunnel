@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/libp2p/go-reuseport"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
@@ -319,17 +320,23 @@ func (t *tunnel) run(ctx context.Context) {
 	if err != nil {
 		t.log.Fatalf("error resolving address: %v", err)
 	}
-	// Bind a plain UDP socket rather than one with SO_REUSEPORT. udptunnel owns
-	// exactly one socket per port, and SO_REUSEPORT would let a second instance
-	// bind the same port silently and split traffic between the two instead of
-	// failing with "address already in use". For a single-socket daemon, loud
-	// startup failure is the safer guarantee; see docs/BENCHMARKS.md for the A/B
-	// measurement showing no throughput cost to dropping it.
-	sock, err := net.ListenUDP("udp4", laddr)
+	// Bind one SO_REUSEPORT socket via go-reuseport, as upstream udptunnel
+	// did. This is a single socket (not the multi-socket concurrent-receiver
+	// prototype tested on a dedicated host and not adopted; see
+	// docs/BENCHMARKS.md): by owner decision the receive path stays
+	// single-threaded, with at most one ownership trade-off — a second
+	// same-euid process could bind the same port silently and split traffic
+	// instead of failing with "address already in use".
+	lp, err := reuseport.ListenPacket("udp4", laddr.String())
 	if err != nil {
 		t.log.Fatalf("error listening on socket: %v", err)
 	}
-	defer sock.Close()
+	defer lp.Close()
+	// The batch receiver/sender paths require a concrete *net.UDPConn.
+	sock, ok := lp.(*net.UDPConn)
+	if !ok {
+		t.log.Fatalf("error listening on socket: reuseport returned %T, want *net.UDPConn", lp)
+	}
 	if err := sock.SetReadBuffer(4 << 20); err != nil {
 		t.log.Printf("failed to set read buffer size: %v", err)
 	}
