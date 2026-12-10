@@ -32,10 +32,23 @@ jobs:
       - name: test (race)
         run: go test -race -count=1 ./...
 
+      - name: fuzz smoke (30s each)
+        run: |
+          for f in FuzzParseAuthMessage FuzzParseAssignMessage FuzzParseRouteGet FuzzIPPacketAccessors; do
+            go test -run '^$' -fuzz "$f" -fuzztime 30s ./... || exit 1
+          done
+
       - name: build
         run: |
           CGO_ENABLED=0 go build -o /tmp/udptunnel .
           file /tmp/udptunnel
+          /tmp/udptunnel -version
+
+      - name: build.sh release assets
+        run: |
+          ./build.sh
+          ls -l dist
+          ./dist/udptunnel-amd64 -version
 
       - name: cross-compile release targets
         run: |
