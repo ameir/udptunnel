@@ -137,8 +137,10 @@ mostly measure the kernel's crypto and GRO, not this tunnel.
   numbers below (the sequential default is 3 trials; set `TRIALS` /
   `DURATION` to change it).
 * TUN MTU: 1420 on both ends for every run.
-* No CPU pinning. The containers share the host's 8 vCPUs, so the scheduler
-  moves work between cores; that adds run-to-run noise to the absolute numbers.
+* No CPU pinning and no `--cpus`/cgroup CPU limit in any bench script. The
+  containers share the host's 8 vCPUs on one shared virtualized host, so the
+  scheduler (and any co-tenants) moves work between cores; that adds
+  run-to-run noise to the absolute numbers.
 * Interleaving: the headline run used `INTERLEAVE=1 TRIALS=5`. For each
   stream count, each trial round boots every leg fresh (new containers and
   network) and runs one trial per leg, with the starting leg rotated by
@@ -221,15 +223,69 @@ the raw medians across separate blocks of time, are the headline result.
 | Host OS         | Ubuntu 26.04.1 LTS                                           |
 | Kernel          | `Linux 7.0.0-44-generic x86_64`                              |
 | CPU             | AMD EPYC 7K62 48-Core (8 vCPUs visible to the containers)   |
+| Tenancy         | Two rootless containers on one shared virtualized host (8 vCPUs of the 48-core part); no CPU pinning and no `--cpus`/cgroup CPU limit in the bench scripts |
+| Host RAM        | 15 GiB total (`free -h`; `MemTotal` 16370324 kB) — documentation-time snapshot, see below |
 | Go toolchain    | `go1.27.0 linux/amd64`                                       |
 | Container tool  | `podman 6.2.1` (rootless)                                    |
 | Image           | `udpt-bench:latest` (locally built from `docker.io/library/ubuntu:24.04` with iproute2/iputils-ping/iperf3 3.16 preinstalled, the `profile.sh` pattern; boot scripts still apt-install the same packages) |
 | udptunnel rev   | `ad8910b` measured tree (branch `ameir/release-readiness`); datapath Go code is unchanged since `8988d3b` apart from comments — every later commit up to the measured tree is docs/scripts/CI/benchmark tests only (verified with `git diff 8988d3b..ad8910b -- '*.go'` outside test files: comments only), and the commit adding this document's numbers touches only this file |
 | wireguard-go    | `v0.0.0-20261024220952-b3bc704ef0ee` (v0.0.20250522)         |
 | TUN MTU         | 1420                                                         |
+| Bridge (outer) MTU | Raw leg sets the ethernet MTU to 1420; tunnel legs leave the bridge at its default 1500 (TUN MTU 1420 on tunnel legs) |
 | Socket buffers  | 4 MiB request granted (`net.core.{r,w}mem_max` = 4 MiB)      |
+| TCP sysctls (host) | `net.ipv4.tcp_rmem` = `4096 131072 33554432`, `net.ipv4.tcp_wmem` = `4096 16384 4194304`, `net.core.default_qdisc` = `fq_codel` (documentation-time snapshot, see below) |
 | iperf3          | `-t 5 -P {1,4}`, receiver rate, 5 interleaved rounds         |
+| iperf3 version (executed) | `iperf 3.16 (cJSON 1.7.15)`, verified in-container (`podman run --rm udpt-bench:latest iperf3 --version`) |
 | CPU pinning     | none                                                         |
+
+Two labelling notes. First, the fresh run did **not** capture steal, load
+average, or cpu-frequency governor state. A **review-time snapshot** of this
+host (taken after the run, during review) showed cumulative steal 0.65%
+from `/proc/stat`, a load average of 4.58–6.61 on 8 vCPUs, and no cpufreq
+governor sysfs exposed by the VM ("governor: not exposed by hypervisor");
+when rechecked at documentation time, `/sys/devices/system/cpu/cpufreq/policy0/scaling_governor`
+was likewise absent. Neither snapshot is a measurement from during the run,
+and the split of any run-to-run variance among steal, co-tenant load, and
+governor/thermal state cannot be recovered after the fact. Second, the RAM
+and TCP-sysctl values in the table above were read on this host at
+documentation time (after the run), not during it.
+
+Future runs should record a host snapshot at run time, including the
+iperf3 version actually executed inside the container (boot scripts in
+non-prebuilt modes apt-install iperf3, so it can drift from the image's):
+
+```sh
+uname -a && grep PRETTY_NAME /etc/os-release
+lscpu | grep -E 'Model name|CPU\(s\)|Hypervisor|Virtualization'
+free -h
+cat /proc/loadavg
+awk '/^cpu /{total=0; for(i=2;i<=NF;i++) total+=$i; printf "steal %.2f%%\n", 100*$9/total}' /proc/stat
+cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>&1 || echo "governor: not exposed by hypervisor"
+sysctl net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.default_qdisc
+podman run --rm "$IMAGE" iperf3 --version
+```
+
+### Why absolute numbers differ from historical runs
+
+Datapath code cannot explain a slowdown between runs: `udp_batch.go` and
+`udp_gso.go` are identical from `36352cd` to HEAD (empty `git diff`), the
+`tunnel.go` hunks in that range touch no forwarding function (imports and
+the reuseport removal, the socket bind, and auth/session bookkeeping), and
+since `8988d3b` the datapath is byte-identical apart from a comment.
+
+The paired evidence agrees. The interleaved v1-vs-v2 A/B (see the regression
+check below) measured the two code versions adjacently with differences
+within noise (+0.10 Gbit/s at P=1, −0.12 Gbit/s at P=4). The fresh GSO medians
+(3.90 / 3.94 Gbit/s at P=1/P=4) are not slower than the prior run's
+(3.69 / 3.96), and wireguard-go is similar (2.81→2.55 at P=1, 2.82→2.82 at
+P=4). What moved is the code-free raw leg (P=4 median 57.60 → 42.40 Gbit/s,
+fresh range 33.7–55.0 Gbit/s) — host/run-condition variance on a shared
+container topology with no pinning and no CPU limits, not a tunnel-code
+change. The exact split between co-tenant load, steal, governor/thermal
+state, and kernel drift on the historical days is unproven and cannot be
+recovered without rerunning the same harness on the original hardware;
+comparisons should therefore be read as ratios within a topology/run, as
+the paired analysis above does.
 
 ### Raw baseline
 
