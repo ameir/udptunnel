@@ -219,6 +219,146 @@ func TestTunnelDevicePrefersActualName(t *testing.T) {
 	}
 }
 
+func TestPlanConfig(t *testing.T) {
+	u := func(v uint) *uint { return &v }
+
+	tests := []struct {
+		name       string
+		config     TunnelConfig
+		serverMode bool
+		wantErr    bool
+	}{
+		{
+			name: "valid server config",
+			config: TunnelConfig{
+				Server:         ":8000",
+				TunnelAddress:  "10.0.0.1",
+				TunnelNetwork:  "10.0.0.0/24",
+				AllowedClients: []string{aliceSecret},
+			},
+			serverMode: true,
+		},
+		{
+			name: "valid client config applies the default heartbeat",
+			config: TunnelConfig{
+				Server: "example.com:8000",
+				Secret: aliceSecret,
+			},
+			serverMode: false,
+		},
+		{
+			// Regression: a server ignored HeartbeatInterval but still rejected an
+			// out-of-range value, so a shared config refused to start.
+			name: "server ignores an out-of-range HeartbeatInterval",
+			config: TunnelConfig{
+				Server:            ":8000",
+				TunnelAddress:     "10.0.0.1",
+				TunnelNetwork:     "10.0.0.0/24",
+				AllowedClients:    []string{aliceSecret},
+				HeartbeatInterval: u(maxHeartbeatSeconds + 1),
+			},
+			serverMode: true,
+		},
+		{
+			name: "client rejects an out-of-range HeartbeatInterval",
+			config: TunnelConfig{
+				Server:            "example.com:8000",
+				Secret:            aliceSecret,
+				HeartbeatInterval: u(maxHeartbeatSeconds + 1),
+			},
+			wantErr: true,
+		},
+		{
+			name:    "missing Server",
+			config:  TunnelConfig{},
+			wantErr: true,
+		},
+		{
+			name: "server missing TunnelAddress",
+			config: TunnelConfig{
+				Server:         ":8000",
+				TunnelNetwork:  "10.0.0.0/24",
+				AllowedClients: []string{aliceSecret},
+			},
+			wantErr: true,
+		},
+		{
+			name: "server missing TunnelNetwork",
+			config: TunnelConfig{
+				Server:         ":8000",
+				TunnelAddress:  "10.0.0.1",
+				AllowedClients: []string{aliceSecret},
+			},
+			wantErr: true,
+		},
+		{
+			name: "server missing AllowedClients",
+			config: TunnelConfig{
+				Server:        ":8000",
+				TunnelAddress: "10.0.0.1",
+				TunnelNetwork: "10.0.0.0/24",
+			},
+			wantErr: true,
+		},
+		{
+			name:    "client missing Secret",
+			config:  TunnelConfig{Server: "example.com:8000"},
+			wantErr: true,
+		},
+		{
+			name: "client with a malformed Secret",
+			config: TunnelConfig{
+				Server: "example.com:8000",
+				Secret: "alice",
+			},
+			wantErr: true,
+		},
+		{
+			name: "MTU above the datagram ceiling is refused",
+			config: TunnelConfig{
+				Server: "example.com:8000",
+				Secret: aliceSecret,
+				MTU:    maxTunnelMTU + 1,
+			},
+			wantErr: true,
+		},
+		{
+			name: "server with a malformed TunnelNetwork",
+			config: TunnelConfig{
+				Server:         ":8000",
+				TunnelAddress:  "10.0.0.1",
+				TunnelNetwork:  "not-a-cidr",
+				AllowedClients: []string{aliceSecret},
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plan, err := planConfig(&tt.config)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("planConfig(%+v) succeeded, want error", tt.config)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("planConfig(%+v): %v", tt.config, err)
+			}
+			if plan.serverMode != tt.serverMode {
+				t.Fatalf("serverMode = %v, want %v", plan.serverMode, tt.serverMode)
+			}
+			if !plan.serverMode && plan.beatInterval <= 0 {
+				t.Fatalf("client beatInterval = %v, want positive", plan.beatInterval)
+			}
+			if plan.serverMode && !plan.network.IsValid() {
+				t.Fatalf("server network = %v, want valid", plan.network)
+			}
+		})
+	}
+}
+
 func TestConfigUsesServerField(t *testing.T) {
 	// The UDP endpoint is "Server" now. Decoding the old "NetworkAddress" key
 	// silently leaves Server empty, so the config would fail later with a

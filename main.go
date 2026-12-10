@@ -197,42 +197,9 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 	if err := json.Unmarshal(c, &config); err != nil {
 		logger.Fatalf("unable to decode config: %v", err)
 	}
-	if config.HeartbeatInterval == nil {
-		config.HeartbeatInterval = new(uint)
-		*config.HeartbeatInterval = 30
-	}
-	beatInterval, err := heartbeatInterval(config.HeartbeatInterval)
+	plan, err := planConfig(&config)
 	if err != nil {
 		logger.Fatalf("%v", err)
-	}
-	// A blank host means ListenPacket binds locally as a server; any host means
-	// the client resolves that endpoint once at startup and sends traffic to it.
-	host, _, err := net.SplitHostPort(config.Server)
-	if err != nil {
-		logger.Fatalf("invalid Server address: %v", err)
-	}
-	serverMode := host == ""
-	if serverMode {
-		if config.TunnelAddress == "" {
-			logger.Fatal("required TunnelAddress field must be specified in server mode")
-		}
-		if config.TunnelNetwork == "" {
-			logger.Fatal("required TunnelNetwork field must be specified in server mode")
-		}
-		if len(config.AllowedClients) == 0 {
-			logger.Fatal("required AllowedClients field must be specified in server mode")
-		}
-	} else {
-		if config.Secret == "" {
-			logger.Fatal("required Secret field must be specified in client mode")
-		}
-		if _, err := validateSecret(config.Secret); err != nil {
-			logger.Fatalf("invalid Secret: %v", err)
-		}
-		// An empty TunnelAddress means the client asks the server to assign one.
-	}
-	if config.MTU > maxTunnelMTU {
-		logger.Fatalf("MTU %d is larger than %d, the largest IP packet that fits in one UDP datagram", config.MTU, maxTunnelMTU)
 	}
 	if config.MTU > maxFragmentationFreeMTU {
 		logger.Printf("warning: MTU %d exceeds %d, so outer datagrams are fragmented on a 1500-byte path", config.MTU, maxFragmentationFreeMTU)
@@ -285,12 +252,12 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 	// TunnelAddress is only meaningful in server mode. A client is given its
 	// address by the server, so a stale or malformed value left in a client
 	// config must not abort startup for a field that has no effect.
-	if serverMode {
+	if plan.serverMode && config.TunnelAddress != "" {
 		if ip, err := netip.ParseAddr(config.TunnelAddress); err != nil || !ip.Is4() {
 			logger.Fatalf("private tunnel address must be valid IPv4 address")
 		}
 	}
-	if !serverMode && config.TunnelAddress != "" {
+	if !plan.serverMode && config.TunnelAddress != "" {
 		// The server owns the address pool, so a client cannot choose its own
 		// address. Say so rather than silently ignoring a configured value.
 		logger.Printf("ignoring TunnelAddress %s: the server assigns client addresses", config.TunnelAddress)
@@ -299,35 +266,94 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 	tunn = &tunnel{
 		cpuProfile:        config.CPUProfile,
 		cpuProfileSeconds: config.CPUProfileSeconds,
-		server:            serverMode,
+		server:            plan.serverMode,
 		tunDevName:        config.TunnelDevice,
 		tunMTU:            config.MTU,
 		netAddr:           config.Server,
-		beatInterval:      beatInterval,
+		beatInterval:      plan.beatInterval,
 		disableGsoGro:     config.DisableGsoGro,
 		secret:            config.Secret,
 		noServerRoute:     config.NoServerRoute,
 		log:               logger,
 	}
-	if serverMode {
+	if plan.serverMode {
 		tunn.tunLocalAddr = config.TunnelAddress
+		tunn.tunNetwork = plan.network
 
-		network, err := netip.ParsePrefix(config.TunnelNetwork)
-		if err != nil || !network.Addr().Is4() {
-			logger.Fatalf("TunnelNetwork must be a valid IPv4 CIDR, such as 10.0.0.0/24")
-		}
-		tunn.tunNetwork = network.Masked()
 		serverIP, err := netip.ParseAddr(config.TunnelAddress)
 		if err != nil {
 			logger.Fatalf("private tunnel address must be valid IPv4 address")
 		}
-		auth, err := newServerAuth(config.AllowedClients, network, serverIP.As4())
+		auth, err := newServerAuth(config.AllowedClients, plan.network, serverIP.As4())
 		if err != nil {
 			logger.Fatalf("invalid client authorization config: %v", err)
 		}
 		tunn.auth = auth
 	}
 	return tunn, logger, closer
+}
+
+// configPlan is the validated form of a TunnelConfig: the parts of the
+// configuration that depend on whether the daemon is a server or a client,
+// computed once so that startup and tests share the same checks.
+type configPlan struct {
+	serverMode   bool
+	beatInterval time.Duration
+	network      netip.Prefix // server mode only
+}
+
+// planConfig validates a decoded TunnelConfig and returns the derived settings.
+// It is separated from loadConfig so the checks can be tested without reading
+// files or starting a tunnel. The returned error describes the first invalid
+// field in terms an operator can act on.
+func planConfig(config *TunnelConfig) (configPlan, error) {
+	if config.HeartbeatInterval == nil {
+		config.HeartbeatInterval = new(uint)
+		*config.HeartbeatInterval = 30
+	}
+	// A blank host means ListenPacket binds locally as a server; any host means
+	// the client resolves that endpoint once at startup and sends traffic to it.
+	host, _, err := net.SplitHostPort(config.Server)
+	if err != nil {
+		return configPlan{}, fmt.Errorf("invalid Server address: %v", err)
+	}
+	plan := configPlan{serverMode: host == ""}
+	if plan.serverMode {
+		if config.TunnelAddress == "" {
+			return configPlan{}, fmt.Errorf("required TunnelAddress field must be specified in server mode")
+		}
+		if config.TunnelNetwork == "" {
+			return configPlan{}, fmt.Errorf("required TunnelNetwork field must be specified in server mode")
+		}
+		if len(config.AllowedClients) == 0 {
+			return configPlan{}, fmt.Errorf("required AllowedClients field must be specified in server mode")
+		}
+	} else {
+		if config.Secret == "" {
+			return configPlan{}, fmt.Errorf("required Secret field must be specified in client mode")
+		}
+		if _, err := validateSecret(config.Secret); err != nil {
+			return configPlan{}, fmt.Errorf("invalid Secret: %v", err)
+		}
+		// HeartbeatInterval only applies to the client. A server ignores it, so
+		// an out-of-range value left in a shared config must not block startup.
+		beatInterval, err := heartbeatInterval(config.HeartbeatInterval)
+		if err != nil {
+			return configPlan{}, err
+		}
+		plan.beatInterval = beatInterval
+	}
+	if config.MTU > maxTunnelMTU {
+		return configPlan{}, fmt.Errorf("MTU %d is larger than %d, the largest IP packet that fits in one UDP datagram", config.MTU, maxTunnelMTU)
+	}
+	if plan.serverMode {
+		network, err := netip.ParsePrefix(config.TunnelNetwork)
+		if err != nil || !network.Addr().Is4() {
+			return configPlan{}, fmt.Errorf("TunnelNetwork must be a valid IPv4 CIDR, such as 10.0.0.0/24")
+		}
+		plan.network = network.Masked()
+	}
+	return plan, nil
 }
 
 // defaultHeartbeatInterval is the client heartbeat when the config omits one.
