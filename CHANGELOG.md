@@ -32,6 +32,11 @@ configuration changes.
 
 * A server no longer rejects startup over an out-of-range `HeartbeatInterval`,
   which only applies to the client.
+* A race between client (re)registration, a same-address takeover, and stale
+  session cleanup that could leave a live session whose secret was no longer
+  bound to it. Session and binding updates are now done in one critical section,
+  and a binding is released only when no live session still claims it. This also
+  fixes intermittent failures in the takeover/cleanup tests under `-race`.
 
 ## [0.0.2] - 2026-12-04
 

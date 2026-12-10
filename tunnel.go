@@ -1054,23 +1054,35 @@ func (t *tunnel) registerAuthenticatedClient(secret, clientTunIP string, raddr *
 	tunIPKey := ip4Key(parsedTunIP)
 	clientKey := raddr.AddrPort()
 
-	// A secret identifies one device. If it now arrives from a different
-	// public address, the device moved: keep only the newest session so this
-	// secret's tunnel address is never held by two sessions at once. A
-	// second host using the same secret is indistinguishable from a move,
-	// and appears here as a log line rather than as silent traffic sharing.
+	// Publish the assignment before the session becomes visible so a concurrent
+	// packet lookup never sees a zero assigned address.
+	assigned := binary.BigEndian.Uint32(tunIPKey[:])
+
+	// The session map and the secret-to-address binding are updated together
+	// under activeClientsMu (lock order activeClientsMu -> auth.mu, then
+	// session.mu). Keeping them in one critical section is what preserves the
+	// invariant "every live session has a binding and every binding has a live
+	// session" at every instant, rather than only after the call returns. A
+	// takeover of the same public address (two secrets, or the same secret
+	// moving) then cannot interleave between the binding update and the session
+	// update and leave a session whose secret is bound elsewhere.
+	t.activeClientsMu.Lock()
+
+	// A secret identifies one device. If it now arrives from a different public
+	// address, the device moved: remove the previous session so this secret's
+	// tunnel address is never held by two sessions at once. A second host using
+	// the same secret is indistinguishable from a move, and appears here as a
+	// log line rather than as silent traffic sharing.
 	previous, moved := t.auth.bind(secret, clientKey)
+	var previousTunnelIP, previousSecret string
 	if moved {
-		t.evictSession(previous, secret)
+		previousTunnelIP, _ = t.evictSessionLocked(previous, secret)
 	}
 
-	t.activeClientsMu.Lock()
 	session, loaded := t.activeClients[clientKey]
 	if !loaded {
 		session = &clientSession{}
-		// Publish the assignment before the session becomes visible so a
-		// concurrent packet lookup never sees a zero assigned address.
-		session.assigned.Store(binary.BigEndian.Uint32(tunIPKey[:]))
+		session.assigned.Store(assigned)
 		session.secret = secret
 		session.tunnelIP = clientTunIP
 		session.lastActive = time.Now()
@@ -1081,12 +1093,16 @@ func (t *tunnel) registerAuthenticatedClient(secret, clientTunIP string, raddr *
 	// cleanupStaleClients could delete the session between lookup and refresh,
 	// dropping an authenticated registration and leaving auth.bind dangling.
 	session.mu.Lock()
-	previousTunnelIP := session.tunnelIP
-	previousSecret := session.secret
+	if previousTunnelIP == "" && session.tunnelIP != "" && session.tunnelIP != clientTunIP {
+		previousTunnelIP = session.tunnelIP
+	}
+	if previousSecret == "" {
+		previousSecret = session.secret
+	}
 	session.lastActive = time.Now()
 	session.secret = secret
 	session.tunnelIP = clientTunIP
-	session.assigned.Store(binary.BigEndian.Uint32(tunIPKey[:]))
+	session.assigned.Store(assigned)
 	session.mu.Unlock()
 	t.activeClientsMu.Unlock()
 
@@ -1141,32 +1157,38 @@ func (t *tunnel) logAuthEvent(format string, args ...interface{}) {
 // stale binding would then drop the session that legitimately owns it.
 func (t *tunnel) evictSession(addr netip.AddrPort, secret string) {
 	t.activeClientsMu.Lock()
-	session, ok := t.activeClients[addr]
-	if ok {
-		session.mu.Lock()
-		owned := secret == "" || session.secret == secret
-		session.mu.Unlock()
-		if !owned {
-			t.activeClientsMu.Unlock()
-			return
-		}
-		delete(t.activeClients, addr)
-	}
+	tunIP, removed := t.evictSessionLocked(addr, secret)
 	t.activeClientsMu.Unlock()
-	if !ok {
+	if !removed {
 		return
 	}
-
-	session.mu.Lock()
-	tunIP := session.tunnelIP
-	session.mu.Unlock()
-
 	tunIPKey := ip4KeyFromString(tunIP)
 	if current, ok := t.tunnelIPtoClient.Load(tunIPKey); ok {
 		if currentAddr, ok := current.(*net.UDPAddr); ok && currentAddr.AddrPort() == addr {
 			t.tunnelIPtoClient.Delete(tunIPKey)
 		}
 	}
+}
+
+// evictSessionLocked removes the session at addr when secret is empty or owns
+// it, returning the removed session's tunnel IP and whether anything was
+// removed. It must be called with activeClientsMu held. The caller is
+// responsible for the tunnelIPtoClient cleanup, which is done outside the lock
+// to keep the critical section short.
+func (t *tunnel) evictSessionLocked(addr netip.AddrPort, secret string) (tunnelIP string, removed bool) {
+	session, ok := t.activeClients[addr]
+	if !ok {
+		return "", false
+	}
+	session.mu.Lock()
+	owned := secret == "" || session.secret == secret
+	tunIP := session.tunnelIP
+	session.mu.Unlock()
+	if !owned {
+		return "", false
+	}
+	delete(t.activeClients, addr)
+	return tunIP, true
 }
 
 func (t *tunnel) setAuthNonce(nonce string) {
@@ -1327,11 +1349,24 @@ func (t *tunnel) cleanupStaleClients(ctx context.Context, staleTimeout time.Dura
 				continue
 			}
 
-			// Delete under the map lock, then log and release the auth binding
-			// outside it. Logging and auth.release both take locks of their own,
-			// and holding activeClientsMu across them stalls registration and the
-			// data path for no reason.
+			// Delete under the map lock and remember which secrets' bindings
+			// became removable, then do the slow work (logging, the route map,
+			// auth.release) outside it. Logging and auth.release take locks of
+			// their own, and holding activeClientsMu across them stalls the data
+			// path.
+			//
+			// The binding is released only when no live session for the secret
+			// remains. Computing that under the same lock that removed the
+			// session is what keeps the invariant "every live session has a
+			// binding, and every binding has a live session" true at every
+			// instant, not just once cleanup returns: a takeover that raced in
+			// moved the binding to a newer session, which must keep it.
 			var removed []staleEntry
+			type releaseOp struct {
+				secret string
+				addr   netip.AddrPort
+			}
+			var releases []releaseOp
 			t.activeClientsMu.Lock()
 			for _, entry := range stale {
 				if cur, ok := t.activeClients[entry.key]; !ok || cur != entry.session {
@@ -1345,6 +1380,9 @@ func (t *tunnel) cleanupStaleClients(ctx context.Context, staleTimeout time.Dura
 				}
 				delete(t.activeClients, entry.key)
 				removed = append(removed, entry)
+				if entry.secret != "" && !t.bindingHeldBySessionLocked(entry.secret, entry.key) {
+					releases = append(releases, releaseOp{secret: entry.secret, addr: entry.key})
+				}
 			}
 			t.activeClientsMu.Unlock()
 
@@ -1363,15 +1401,43 @@ func (t *tunnel) cleanupStaleClients(ctx context.Context, staleTimeout time.Dura
 						}
 					}
 				}
+			}
 
-				// Forget the secret's address so its next connection is
-				// treated as fresh rather than as a move from this session.
-				if entry.secret != "" {
-					t.auth.release(entry.secret, entry.key)
-				}
+			// Forget each released secret's address so its next connection is
+			// treated as fresh rather than as a move from a session that is
+			// gone. auth.release only deletes a binding that still points at
+			// addr, so a takeover that moved it after the unlock is unaffected.
+			for _, op := range releases {
+				t.auth.release(op.secret, op.addr)
 			}
 		}
 	}
+}
+
+// bindingHeldBySessionLocked reports whether some live session other than
+// exemptKey is bound to secret. It must be called with activeClientsMu held,
+// which is what lets cleanup decide to release a binding in the same critical
+// section that removed the session. It takes auth.mu, so it must not be called
+// with auth.mu held.
+func (t *tunnel) bindingHeldBySessionLocked(secret string, exemptKey netip.AddrPort) bool {
+	t.auth.mu.Lock()
+	bound, ok := t.auth.secretToAddr[secret]
+	t.auth.mu.Unlock()
+	if !ok || bound == exemptKey {
+		return false
+	}
+	_, live := t.activeClients[bound]
+	return live
+}
+
+// bindingHeldBySession reports whether some live session other than exemptKey
+// is bound to secret. It takes both locks itself, so tests can call it without
+// holding activeClientsMu; cleanup uses bindingHeldBySessionLocked instead,
+// which expects that lock to be held.
+func (t *tunnel) bindingHeldBySession(secret string, exemptKey netip.AddrPort) bool {
+	t.activeClientsMu.RLock()
+	defer t.activeClientsMu.RUnlock()
+	return t.bindingHeldBySessionLocked(secret, exemptKey)
 }
 
 func (t *tunnel) logConnectedClients(ctx context.Context, interval time.Duration) {

@@ -55,6 +55,12 @@ The build script writes static binaries to `dist/` and creates
 go build -o udptunnel .
 ```
 
+or, to install it as `udptunnel` on `$PATH`:
+
+```
+go install .
+```
+
 ## Usage ##
 Create a server configuration file:
 

@@ -198,9 +198,50 @@ func TestTakeoverOfStaleAddressAgainstCleanupKeepsBindingAndSession(t *testing.T
 
 		tun.registerAuthenticatedClient(secret, tunIP, addr)
 	}
+	// Stop the cleanup goroutine and wait for it to return, then assert once
+	// both it and the registration loop are quiescent. cleanupStaleClients only
+	// releases a binding whose session is no longer live, so the invariant holds
+	// at rest regardless of how the interleaving ended.
 	cancel()
 	wg.Wait()
 	assertBindingsMatchSessions(t, tun)
+}
+
+// TestCleanupKeepsBindingMovedToNewerSession covers the case that made
+// TestTakeoverOfStaleAddressAgainstCleanup flaky: cleanup decides a session is
+// stale while, concurrently, a takeover has already moved the secret's binding
+// to a newer live session. Releasing the binding unconditionally would delete a
+// binding a live session still owns.
+func TestCleanupKeepsBindingMovedToNewerSession(t *testing.T) {
+	tun := newTestServerTunnel(t, aliceSecret)
+	oldAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
+	newAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 20000}
+
+	// Register at the old address, then move to the new one, which evicts the
+	// old session immediately and repoints the secret's binding at newAddr.
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", oldAddr)
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", newAddr)
+
+	// Cleanup processing the stale old entry must see that the binding is now
+	// held by the live newer session and leave it alone.
+	if !tun.bindingHeldBySession(aliceSecret, oldAddr.AddrPort()) {
+		t.Fatal("bindingHeldBySession did not see the live newer session")
+	}
+	if tun.bindingHeldBySession(aliceSecret, newAddr.AddrPort()) {
+		t.Fatal("bindingHeldBySession treated the exempt live key as held by another")
+	}
+
+	// Releasing the old key, as cleanup would, must not disturb the new binding.
+	tun.auth.release(aliceSecret, oldAddr.AddrPort())
+	tun.auth.mu.Lock()
+	bound := tun.auth.secretToAddr[aliceSecret]
+	tun.auth.mu.Unlock()
+	if bound != newAddr.AddrPort() {
+		t.Fatalf("binding = %v, want it kept at the live session %v", bound, newAddr.AddrPort())
+	}
+	if _, ok := tun.activeClients[newAddr.AddrPort()]; !ok {
+		t.Fatal("live session at the new address is missing")
+	}
 }
 
 func assertBindingsMatchSessions(t *testing.T, tun *tunnel) {

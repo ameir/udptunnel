@@ -108,6 +108,16 @@ inside `activeClientsMu.Lock()` (item 9), `secretToAddr` bindings and
 `activeClients` stay consistent under concurrent moves and cleanup
 (`tunnel_session_test.go`).
 
+A latent race remained and was fixed during the release-readiness pass:
+`registerAuthenticatedClient` updated the auth binding before entering the
+session-map critical section, and `cleanupStaleClients` deleted a session
+before releasing its binding, so a concurrent takeover plus cleanup could
+briefly (and, for the tests, observably) leave a live session whose secret
+was no longer bound to it. Both now update the session map and the binding
+under one critical section, and a binding is released only when no live
+session still claims that secret. Under `go test -race -count=10` the
+takeover and cleanup tests are stable across thousands of iterations.
+
 ### 9. [FIXED] Re-publish can resurrect a session removed by stale cleanup
 
 `registerAuthenticatedClient` (`tunnel.go`) refreshes `session.mu`
