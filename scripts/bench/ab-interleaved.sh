@@ -25,7 +25,10 @@ SRV_IP=192.168.88.2
 CLI_IP=192.168.88.3
 PORT=18000
 
-cleanup() { podman rm -f abx-srv abx-cli >/dev/null 2>&1 || true; }
+cleanup() {
+  podman rm -f abx-srv abx-cli >/dev/null 2>&1 || true
+  podman network rm "$NET" >/dev/null 2>&1 || true
+}
 trap cleanup EXIT
 
 log() { echo "==> $*" >&2; }
@@ -65,7 +68,7 @@ one_trial() {
   podman exec abx-cli sh -c 'pkill iperf3 2>/dev/null||true' || true
   podman exec abx-srv iperf3 -s -1 -D >/dev/null 2>&1
   sleep 0.5
-  podman exec abx-cli iperf3 -c 10.0.0.1 -t "$DURATION" -P "$1" 2>/dev/null \
+  podman exec abx-cli iperf3 -f g -c 10.0.0.1 -t "$DURATION" -P "$1" 2>/dev/null \
     | awk '/receiver/ {print $(NF-2)}' | tail -1
 }
 

@@ -204,7 +204,7 @@ run_matrix() {
       podman exec bench-srv iperf3 -s -1 -D >/dev/null 2>&1
       sleep 1
       local gbps
-      gbps=$(podman exec bench-cli iperf3 -c "$target" -t "$DURATION" -P "$p" 2>/dev/null \
+      gbps=$(podman exec bench-cli iperf3 -f g -c "$target" -t "$DURATION" -P "$p" 2>/dev/null \
         | awk '/receiver/ {print $(NF-2)}' | tail -1)
       echo "$impl,$p,$trial,$gbps"
     done

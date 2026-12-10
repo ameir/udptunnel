@@ -70,7 +70,7 @@ run_matrix() {
       podman exec ab-cli sh -c 'pkill iperf3 2>/dev/null || true' || true
       podman exec ab-srv iperf3 -s -1 -D >/dev/null 2>&1
       sleep 1
-      gbps=$(podman exec ab-cli iperf3 -c 10.0.0.1 -t "$DURATION" -P "$p" 2>/dev/null \
+      gbps=$(podman exec ab-cli iperf3 -f g -c 10.0.0.1 -t "$DURATION" -P "$p" 2>/dev/null \
         | awk '/receiver/ {print $(NF-2)}' | tail -1)
       echo "$impl,$p,$trial,$gbps"
     done
