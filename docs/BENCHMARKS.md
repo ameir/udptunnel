@@ -452,8 +452,9 @@ Round 2 throughput (receiver Gbit/s, medians [ranges], 5 interleaved rounds):
 | `wireguard-go` | 4 | 4.40 | 4.37–4.41 |
 
 Paired within rounds: GSO − wireguard-go median ratio 1.01× [0.99–1.02] at
-P=1 (median delta +0.06 Gbit/s, range −0.04 to +0.09 — one round
-wireguard-go ahead) and 1.07× [1.02–1.08] at P=4 (+0.29 Gbit/s);
+P=1 (median delta +0.06 Gbit/s, range −0.04 to +0.09 — two rounds
+wireguard-go ahead, rounds 3 and 5 at −0.01 and −0.04 Gbit/s) and
+1.07× [1.02–1.08] at P=4 (+0.29 Gbit/s);
 GSO/no-GSO median ratios 3.60× at P=1 and 3.57× at P=4.
 
 Round 2 CPU per run (medians [ranges], same definitions as above):
@@ -472,7 +473,8 @@ Round 2 CPU per run (medians [ranges], same definitions as above):
 Round 2 vs round 1: every leg median moved by at most 1.3% (P=1: raw
 20.92→21.02, GSO 4.77→4.72, noGSO 1.31→1.31, wireguard-go 4.70→4.70;
 P=4: raw 70.39→69.67, GSO 4.62→4.68, noGSO 1.31→1.30, wireguard-go
-4.40→4.40) and cores/Gbit/s were unchanged to two decimals — within
+4.40→4.40) and cores/Gbit/s were essentially unchanged (three small moves:
+raw P=1 0.09→0.10, noGSO P=1 2.57→2.58, noGSO P=4 2.57→2.60) — within
 interleaved noise, as expected for a bind-time-only change to the listen
 mechanism with identical datapath logic. A round-2 profile at 4.69 Gbit/s
 again showed `Syscall6` flat 67.0% server / 69.6% client, `memmove`
