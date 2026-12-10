@@ -392,3 +392,95 @@ func TestCoalesceIsAllocationFree(t *testing.T) {
 		}
 	}
 }
+
+// TestWriteUnbatchedDeliversEveryPacket covers the fallback path taken when a
+// kernel rejects a UDP_SEGMENT super-packet: every packet must still arrive,
+// exactly once, as an ordinary datagram.
+func TestWriteUnbatchedDeliversEveryPacket(t *testing.T) {
+	server := listenUDPTestSocket(t)
+	defer server.Close()
+	client := listenUDPTestSocket(t)
+	defer client.Close()
+
+	sender := newUDPBatchSender(client, false)
+	dst := server.LocalAddr().(*net.UDPAddr)
+
+	const n = maxUDPSendBatch*2 + 5 // more than one full batch
+	packets := make([]udpPacket, n)
+	for i := range packets {
+		packets[i] = udpPacket{data: []byte{byte(i), byte(i >> 8)}, addr: dst}
+	}
+
+	sent, err := sender.writeUnbatched(packets, 0)
+	if err != nil {
+		t.Fatalf("writeUnbatched: %v", err)
+	}
+	if sent != n {
+		t.Fatalf("writeUnbatched sent %d, want %d", sent, n)
+	}
+
+	if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[int]bool, n)
+	buf := make([]byte, 32)
+	for i := 0; i < n; i++ {
+		m, _, err := server.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("packet %d: %v", i, err)
+		}
+		if m != 2 {
+			t.Fatalf("packet %d length = %d, want 2", i, m)
+		}
+		idx := int(buf[0]) | int(buf[1])<<8
+		if seen[idx] {
+			t.Fatalf("packet %d (index %d) delivered more than once", i, idx)
+		}
+		seen[idx] = true
+	}
+	if len(seen) != n {
+		t.Fatalf("delivered %d unique packets, want %d", len(seen), n)
+	}
+}
+
+// TestWriteUnbatchedResumesFromOffset checks that the start offset used by the
+// GSO-fallback retry is honoured, so already-sent packets are not resent.
+func TestWriteUnbatchedResumesFromOffset(t *testing.T) {
+	server := listenUDPTestSocket(t)
+	defer server.Close()
+	client := listenUDPTestSocket(t)
+	defer client.Close()
+
+	sender := newUDPBatchSender(client, false)
+	dst := server.LocalAddr().(*net.UDPAddr)
+	packets := []udpPacket{
+		{data: []byte{0}, addr: dst},
+		{data: []byte{1}, addr: dst},
+		{data: []byte{2}, addr: dst},
+	}
+
+	sent, err := sender.writeUnbatched(packets, 2)
+	if err != nil {
+		t.Fatalf("writeUnbatched: %v", err)
+	}
+	if sent != 3 {
+		t.Fatalf("writeUnbatched from offset 2 sent %d total, want 3", sent)
+	}
+
+	if err := server.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 8)
+	m, _, err := server.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if m != 1 || buf[0] != 2 {
+		t.Fatalf("received %v, want only packet 2", buf[:m])
+	}
+	// No more packets should follow.
+	_ = server.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, _, err := server.ReadFromUDP(buf); err == nil {
+		t.Fatal("a packet before the start offset was resent")
+	}
+}

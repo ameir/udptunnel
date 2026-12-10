@@ -67,7 +67,7 @@ addresses via netlink.
 Changing the server IP without restarting the client is intentionally
 unsupported (`README.md`). The client resolves `Server` once at
 startup (`resolveServerAddr` + `pinServerRoute`, `tunnel.go`) into an
-immutable `serverUDPAddr *net.UDPAddr` (`tunnel.go`, `1261-1267`), and
+immutable `serverUDPAddr *net.UDPAddr` (`tunnel.go`), and
 drops datagrams from any other `IP:port` (`fromServer`/`udpAddrEqual`,
 `tunnel.go`). Dynamic re-resolution (`atomic.Value`
 and `loadServerUDPAddr`) has been removed accordingly.
@@ -235,3 +235,70 @@ the outer UDP socket rather than the TUN device.
   lock (`tunnel.go`).
 - `reportDrops` uses the `reportDrop` method instead of allocating a per-tick
   closure (`tunnel.go`).
+
+## Release-readiness pass (baseline review follow-up)
+
+Items raised by an independent read-only review of `36352cd`, and how they were
+disposed of in this pass. See the commit log for the exact diffs.
+
+### [FIXED] Documented install path pointed at a different module
+
+`go.mod`, `README.md`, and `CHANGELOG.md` now use the fork's own module path,
+`github.com/ameir/udptunnel`, matching the `origin` remote. `go install
+github.com/ameir/udptunnel@latest` installs this code, not upstream dsnet.
+
+### [FIXED] Go package-doc example configs were invalid
+
+`main.go` example configs used `alice-secret`; `validateSecret` requires
+`user:pass` and would refuse to start. The examples now use `alice:hunter2`.
+
+### [FIXED] Unauthenticated `auth|` path was unbounded and allocation-heavy
+
+- Per-source token bucket (`serverAuth.allow`) caps how many auth messages one
+  source can make the server parse and answer (burst 10, refill 10 per 5s ≈ 2/s),
+  so a flood costs a map lookup and a token test, not a parse and a reply. Idle
+  buckets are swept so cycling source addresses cannot grow the map without
+  bound.
+- `parseAuthMessage` no longer copies the whole payload with `string()` and no
+  longer uses `strings.Split`; it returns nonce/token as subslices and takes one
+  secret copy, used as the map key. A test asserts ≤1 allocation per call.
+- An unknown secret is now dropped **silently** instead of answered with
+  `deny|`, which removes the allow-list-membership leak and the reflection. A
+  challenge is only ever sent when a valid secret is presented, so reflection is
+  gated behind knowing a secret. Fuzz targets cover the parser.
+
+### [FIXED] `go.mod` required `go 1.26.0`
+
+Lowered to `go 1.25.0`, the real floor imposed by the current `golang.org/x/net`
+and `golang.org/x/sys` versions (the code itself needs only ~1.21 features). The
+vulnerability-fixed `x/net` releases require `go 1.26`; the advisories are in
+HTML/HTTP packages this daemon does not import, so staying on the older `x/net`
+is a documented, low-risk choice rather than a silent one.
+
+### [DECIDED] SO_REUSEPORT on the server port
+
+The server now uses `net.ListenUDP` instead of `reuseport.ListenPacket`, so a
+second instance on the same port fails loudly with "address already in use"
+rather than silently sharing and splitting traffic. A/B measurement
+(`scripts/bench/ab-*.sh`) showed no throughput cost: see `docs/BENCHMARKS.md`.
+
+### [FIXED] `build.sh` naming and version stamping
+
+`build.sh` hard-codes the `udptunnel` asset name (not `basename $PWD`) and
+stamps `main.version` (from a git tag, `$VERSION`, or `devel`), so release
+binaries report their identity.
+
+### [FIXED] Added `-version`; rejected negative MTU; binary hash via os.Executable
+
+`udptunnel -version` prints version and revision. A negative `MTU` is now
+refused instead of silently coerced to the default. The startup binary hash uses
+`os.Executable` (works for a bare `$PATH` name) and streams the file.
+
+### [FIXED] Test gaps
+
+Added fuzz targets for every internet-facing parser (`parseAuthMessage`,
+`parseAssignMessage`, `parseRouteGet`, the IP accessors), fake-`ip` tests for
+route/address helpers including created-vs-pre-existing ownership, `writeUnbatched`
+delivery/offset tests, hostile-packet-content tests, and the auth rate-limit and
+allocation tests. Datapath TUN↔UDP and config parsing are covered from the
+previous pass.
