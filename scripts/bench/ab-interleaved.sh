@@ -63,16 +63,52 @@ boot() {
   echo "tunnel did not come up" >&2; podman logs abx-srv >&2 || true; exit 1
 }
 
+# container_cpu_us <container>: cumulative cgroup usage_usec (user+system)
+# for the container's own cgroup, read inside the container. See
+# compare.sh for what the delta does and does not capture.
+container_cpu_us() {
+  podman exec "$1" awk '/^usage_usec[[:space:]]/{print $2}' /sys/fs/cgroup/cpu.stat
+}
+
+# parse_iperf_json: iperf3 -J on stdin ->
+# "<gbits> <cli_cpu_pct> <srv_cpu_pct>" (sum_received rate; host_total and
+# remote_total CPU percentages of one core). See compare.sh.
+parse_iperf_json() {
+  awk '
+    /"sum_received":/ { inrecv = 1 }
+    inrecv && /"bits_per_second"/ {
+      v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); bps = v + 0; inrecv = 0
+    }
+    /"host_total":/ { v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); host = v + 0 }
+    /"remote_total":/ { v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); remote = v + 0 }
+    END { printf "%.2f %.2f %.2f", bps / 1000000000, host, remote }
+  '
+}
+
+# one_trial <streams>: emits the CSV tail after implementation,streams,trial:
+# gbits,cli_iperf_cpu_pct,srv_iperf_cpu_pct,cli_container_cpu_s,srv_container_cpu_s,trial_wall_s
 one_trial() {
+  local cli_before srv_before cli_after srv_after wall0 wall1 json gbps cli_cpu srv_cpu rest
   podman exec abx-srv sh -c 'pkill iperf3 2>/dev/null||true' || true
   podman exec abx-cli sh -c 'pkill iperf3 2>/dev/null||true' || true
   podman exec abx-srv iperf3 -s -1 -D >/dev/null 2>&1
   sleep 0.5
-  podman exec abx-cli iperf3 -f g -c 10.0.0.1 -t "$DURATION" -P "$1" 2>/dev/null \
-    | awk '/receiver/ {print $(NF-2)}' | tail -1
+  cli_before=$(container_cpu_us abx-cli)
+  srv_before=$(container_cpu_us abx-srv)
+  wall0=$(date +%s%N)
+  json=$(podman exec abx-cli iperf3 -J -c 10.0.0.1 -t "$DURATION" -P "$1" 2>/dev/null)
+  wall1=$(date +%s%N)
+  cli_after=$(container_cpu_us abx-cli)
+  srv_after=$(container_cpu_us abx-srv)
+  read -r gbps cli_cpu srv_cpu rest <<EOF
+$(printf '%s' "$json" | parse_iperf_json)
+EOF
+  awk -v cb="$cli_before" -v ca="$cli_after" -v sb="$srv_before" -v sa="$srv_after" \
+      -v w0="$wall0" -v w1="$wall1" -v gbps="$gbps" -v cc="$cli_cpu" -v sc="$srv_cpu" \
+      'BEGIN { printf "%s,%s,%s,%.3f,%.3f,%.3f", gbps, cc, sc, (ca-cb)/1000000, (sa-sb)/1000000, (w1-w0)/1000000000 }'
 }
 
-echo "implementation,streams,trial,gbits_per_sec"
+echo "implementation,streams,trial,gbits_per_sec,cli_iperf_cpu_pct,srv_iperf_cpu_pct,cli_container_cpu_s,srv_container_cpu_s,trial_wall_s"
 for p in 1 4; do
   for t in $(seq 1 "$TRIALS"); do
     # Alternate which binary goes first each trial to cancel any warm-up bias.

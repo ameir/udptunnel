@@ -37,7 +37,17 @@
 #                                       # trial) but the sequential default
 #                                       # confounds leg with time-of-day drift.
 #
-# Output is CSV on stdout: implementation,streams,trial,gbits_per_sec
+# Output is CSV on stdout:
+#   implementation,streams,trial,gbits_per_sec,cli_iperf_cpu_pct,srv_iperf_cpu_pct,cli_container_cpu_s,srv_container_cpu_s,trial_wall_s
+# The first four columns are the historical throughput record. The CPU
+# columns are captured per trial: iperf3's own reported CPU (percent of one
+# core; client process = cli_iperf_cpu_pct via JSON host_total, server
+# process = srv_iperf_cpu_pct via remote_total), the container cgroup
+# cpu.stat usage_usec delta (seconds of user+system CPU for everything in
+# each endpoint container, tunnel daemon included) around the trial, and
+# the measured wall time of the client invocation. Container CPU excludes
+# host kernel work not charged to the container cgroups (e.g. bridge
+# forwarding on the host), so treat it as a lower bound on total CPU cost.
 # In interleaved mode `trial` is the round number: legs with the same
 # streams+trial were measured adjacently in that round.
 #
@@ -219,18 +229,63 @@ wait_tunnel() {
   exit 1
 }
 
+# container_cpu_us <container>: cumulative cgroup CPU usage in microseconds
+# (usage_usec = user + system) for the container's own cgroup, read inside
+# the container. Deltas around a trial measure all CPU charged to that
+# endpoint container (daemon plus iperf3), not host kernel work outside it.
+container_cpu_us() {
+  podman exec "$1" awk '/^usage_usec[[:space:]]/{print $2}' /sys/fs/cgroup/cpu.stat
+}
+
+# parse_iperf_json: read iperf3 -J output on stdin, print
+# "<gbits_per_sec> <cli_cpu_pct> <srv_cpu_pct>" where the rate is
+# end.sum_received.bits_per_second/1e9 (the same receiver figure the text
+# output reported) and the CPU percentages are
+# end.cpu_utilization_percent.host_total (client) and .remote_total
+# (server), each a per-process percent of one core.
+parse_iperf_json() {
+  awk '
+    /"sum_received":/ { inrecv = 1 }
+    inrecv && /"bits_per_second"/ {
+      v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); bps = v + 0; inrecv = 0
+    }
+    /"host_total":/ { v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); host = v + 0 }
+    /"remote_total":/ { v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); remote = v + 0 }
+    END { printf "%.2f %.2f %.2f", bps / 1000000000, host, remote }
+  '
+}
+
+# one_trial <implementation> <streams> <trial> <target>: one iperf3 run
+# against the currently booted leg, emitting the full CSV row including
+# per-trial CPU columns (see the header comment for definitions).
+one_trial() {
+  local impl=$1 p=$2 trial=$3 target=$4
+  local cli_before srv_before cli_after srv_after wall0 wall1 json gbps cli_cpu srv_cpu rest
+  podman exec bench-srv sh -c 'pkill iperf3 2>/dev/null || true' || true
+  podman exec bench-cli sh -c 'pkill iperf3 2>/dev/null || true' || true
+  podman exec bench-srv iperf3 -s -1 -D >/dev/null 2>&1
+  sleep 1
+  cli_before=$(container_cpu_us bench-cli)
+  srv_before=$(container_cpu_us bench-srv)
+  wall0=$(date +%s%N)
+  json=$(podman exec bench-cli iperf3 -J -c "$target" -t "$DURATION" -P "$p" 2>/dev/null)
+  wall1=$(date +%s%N)
+  cli_after=$(container_cpu_us bench-cli)
+  srv_after=$(container_cpu_us bench-srv)
+  read -r gbps cli_cpu srv_cpu rest <<EOF
+$(printf '%s' "$json" | parse_iperf_json)
+EOF
+  awk -v cb="$cli_before" -v ca="$cli_after" -v sb="$srv_before" -v sa="$srv_after" \
+      -v w0="$wall0" -v w1="$wall1" -v impl="$impl" -v p="$p" -v trial="$trial" \
+      -v gbps="$gbps" -v cc="$cli_cpu" -v sc="$srv_cpu" \
+      'BEGIN { printf "%s,%s,%s,%s,%s,%s,%.3f,%.3f,%.3f\n", impl, p, trial, gbps, cc, sc, (ca-cb)/1000000, (sa-sb)/1000000, (w1-w0)/1000000000 }'
+}
+
 run_matrix() {
   local impl=$1 target=${2:-10.0.0.1}
   for p in 1 4; do
     for trial in $(seq 1 "$TRIALS"); do
-      podman exec bench-srv sh -c 'pkill iperf3 2>/dev/null || true' || true
-      podman exec bench-cli sh -c 'pkill iperf3 2>/dev/null || true' || true
-      podman exec bench-srv iperf3 -s -1 -D >/dev/null 2>&1
-      sleep 1
-      local gbps
-      gbps=$(podman exec bench-cli iperf3 -f g -c "$target" -t "$DURATION" -P "$p" 2>/dev/null \
-        | awk '/receiver/ {print $(NF-2)}' | tail -1)
-      echo "$impl,$p,$trial,$gbps"
+      one_trial "$impl" "$p" "$trial" "$target"
     done
   done
 }
@@ -246,19 +301,6 @@ boot_leg() {
     wireguard-go) start_wireguard; wait_tunnel ;;
     *) echo "unknown leg: $impl" >&2; exit 1 ;;
   esac
-}
-
-# one_trial <implementation> <streams> <trial>: a single iperf3 run against
-# the currently booted leg. Mirrors the inner loop of run_matrix.
-one_trial() {
-  local impl=$1 p=$2 trial=$3 target=$4 gbps
-  podman exec bench-srv sh -c 'pkill iperf3 2>/dev/null || true' || true
-  podman exec bench-cli sh -c 'pkill iperf3 2>/dev/null || true' || true
-  podman exec bench-srv iperf3 -s -1 -D >/dev/null 2>&1
-  sleep 1
-  gbps=$(podman exec bench-cli iperf3 -f g -c "$target" -t "$DURATION" -P "$p" 2>/dev/null \
-    | awk '/receiver/ {print $(NF-2)}' | tail -1)
-  echo "$impl,$p,$trial,$gbps"
 }
 
 # run_interleaved: INTERLEAVE=1 mode. For each stream count, each trial round
@@ -304,7 +346,7 @@ cat >"$WORK/cli-nogso.json" <<EOF
 EOF
 cp "$REPO/scripts/bench/wguapi.py" "$WORK/wguapi.py"
 
-echo "implementation,streams,trial,gbits_per_sec"
+echo "implementation,streams,trial,gbits_per_sec,cli_iperf_cpu_pct,srv_iperf_cpu_pct,cli_container_cpu_s,srv_container_cpu_s,trial_wall_s"
 
 if [ "${INTERLEAVE:-0}" = "1" ]; then
   log "interleaved mode: fresh boot per leg per trial, rotated start leg"

@@ -13,7 +13,10 @@
 # Environment: TRIALS (default 5), DURATION (default 5), NET (default ab-net),
 # SUBNET (default 192.168.88.0/24), IMAGE (default ubuntu:24.04).
 #
-# Output is CSV on stdout: implementation,streams,trial,gbits_per_sec
+# Output is CSV on stdout:
+#   implementation,streams,trial,gbits_per_sec,cli_iperf_cpu_pct,srv_iperf_cpu_pct,cli_container_cpu_s,srv_container_cpu_s,trial_wall_s
+# (CPU columns as in compare.sh: iperf3-reported per-process CPU percent of
+# one core, container cgroup cpu.stat deltas, and measured wall time.)
 set -euo pipefail
 
 BASE_BIN=${1:?usage: ab-socket.sh BASE_BIN CANDIDATE_BIN}
@@ -62,17 +65,54 @@ start_one() {
   exit 1
 }
 
+# container_cpu_us <container>: cumulative cgroup usage_usec (user+system)
+# for the container's own cgroup. See compare.sh for definitions/limits.
+container_cpu_us() {
+  podman exec "$1" awk '/^usage_usec[[:space:]]/{print $2}' /sys/fs/cgroup/cpu.stat
+}
+
+# parse_iperf_json: iperf3 -J on stdin ->
+# "<gbits> <cli_cpu_pct> <srv_cpu_pct>". See compare.sh.
+parse_iperf_json() {
+  awk '
+    /"sum_received":/ { inrecv = 1 }
+    inrecv && /"bits_per_second"/ {
+      v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); bps = v + 0; inrecv = 0
+    }
+    /"host_total":/ { v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); host = v + 0 }
+    /"remote_total":/ { v = $0; sub(/.*:/, "", v); gsub(/[^0-9.]/, "", v); remote = v + 0 }
+    END { printf "%.2f %.2f %.2f", bps / 1000000000, host, remote }
+  '
+}
+
+one_trial() {
+  local impl=$1 p=$2 trial=$3
+  local cli_before srv_before cli_after srv_after wall0 wall1 json gbps cli_cpu srv_cpu rest
+  podman exec ab-srv sh -c 'pkill iperf3 2>/dev/null || true' || true
+  podman exec ab-cli sh -c 'pkill iperf3 2>/dev/null || true' || true
+  podman exec ab-srv iperf3 -s -1 -D >/dev/null 2>&1
+  sleep 1
+  cli_before=$(container_cpu_us ab-cli)
+  srv_before=$(container_cpu_us ab-srv)
+  wall0=$(date +%s%N)
+  json=$(podman exec ab-cli iperf3 -J -c 10.0.0.1 -t "$DURATION" -P "$p" 2>/dev/null)
+  wall1=$(date +%s%N)
+  cli_after=$(container_cpu_us ab-cli)
+  srv_after=$(container_cpu_us ab-srv)
+  read -r gbps cli_cpu srv_cpu rest <<EOF
+$(printf '%s' "$json" | parse_iperf_json)
+EOF
+  awk -v cb="$cli_before" -v ca="$cli_after" -v sb="$srv_before" -v sa="$srv_after" \
+      -v w0="$wall0" -v w1="$wall1" -v impl="$impl" -v p="$p" -v trial="$trial" \
+      -v gbps="$gbps" -v cc="$cli_cpu" -v sc="$srv_cpu" \
+      'BEGIN { printf "%s,%s,%s,%s,%s,%s,%.3f,%.3f,%.3f\n", impl, p, trial, gbps, cc, sc, (ca-cb)/1000000, (sa-sb)/1000000, (w1-w0)/1000000000 }'
+}
+
 run_matrix() {
-  local impl=$1 p trial gbps
+  local impl=$1
   for p in 1 4; do
     for trial in $(seq 1 "$TRIALS"); do
-      podman exec ab-srv sh -c 'pkill iperf3 2>/dev/null || true' || true
-      podman exec ab-cli sh -c 'pkill iperf3 2>/dev/null || true' || true
-      podman exec ab-srv iperf3 -s -1 -D >/dev/null 2>&1
-      sleep 1
-      gbps=$(podman exec ab-cli iperf3 -f g -c 10.0.0.1 -t "$DURATION" -P "$p" 2>/dev/null \
-        | awk '/receiver/ {print $(NF-2)}' | tail -1)
-      echo "$impl,$p,$trial,$gbps"
+      one_trial "$impl" "$p" "$trial"
     done
   done
 }
@@ -84,7 +124,7 @@ cat >"$WORK/cli.json" <<EOF
 {"Server":"$SRV_IP:$PORT","Secret":"bench:bench","NoServerRoute":true}
 EOF
 
-echo "implementation,streams,trial,gbits_per_sec"
+echo "implementation,streams,trial,gbits_per_sec,cli_iperf_cpu_pct,srv_iperf_cpu_pct,cli_container_cpu_s,srv_container_cpu_s,trial_wall_s"
 
 log "base binary"
 start_one "$BASE_BIN"
