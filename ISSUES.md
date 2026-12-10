@@ -277,10 +277,15 @@ is a documented, low-risk choice rather than a silent one.
 
 ### [DECIDED] SO_REUSEPORT on the server port
 
-The server now uses `net.ListenUDP` instead of `reuseport.ListenPacket`, so a
-second instance on the same port fails loudly with "address already in use"
-rather than silently sharing and splitting traffic. A/B measurement
-(`scripts/bench/ab-*.sh`) showed no throughput cost: see `docs/BENCHMARKS.md`.
+Owner decision, superseding the earlier `net.ListenUDP` decision: the UDP
+socket binds with `reuseport.ListenPacket` (`github.com/libp2p/go-reuseport`
+v0.4.0), as upstream did, as a **single** socket. The accepted trade-off is
+that a second same-euid instance on the same port can bind silently and
+split traffic instead of failing with "address already in use". A/B
+measurements (`scripts/bench/ab-*.sh`) showed no datapath cost either way,
+and a multi-socket concurrent-receiver prototype (N `SO_REUSEPORT` sockets)
+was measured on a dedicated host, found within interleaved noise, and not
+adopted: see `docs/BENCHMARKS.md`.
 
 ### [FIXED] `build.sh` naming and version stamping
 

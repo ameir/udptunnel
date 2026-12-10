@@ -97,14 +97,17 @@ parameters are identical.
 
 ### SO_REUSEPORT decision
 
-The server binds with `net.ListenUDP`, not `SO_REUSEPORT`. `SO_REUSEPORT`
-would let a second instance bind the same port silently and split traffic
-between the two, whereas a single-socket daemon wants a loud "address already
-in use" so it never runs two owners of one port. To confirm dropping it costs
-nothing, a base binary with `reuseport.ListenPacket` and a candidate with
-`net.ListenUDP` were compared with `scripts/bench/ab-interleaved.sh`, which
-alternates the two binaries on every trial against a prebuilt image so host
-drift cancels out (8 trials per stream each):
+The UDP socket binds with `reuseport.ListenPacket` (`SO_REUSEPORT`,
+`github.com/libp2p/go-reuseport` v0.4.0) as a single socket, as upstream
+udptunnel did — restored per owner decision after an interim period using
+`net.ListenUDP`. The accepted trade-off: `SO_REUSEPORT` lets a second
+same-euid instance bind the same port silently and split traffic between the
+two, instead of failing loudly with "address already in use". To confirm the
+listen mechanism itself costs nothing either way, a base binary with
+`reuseport.ListenPacket` and a candidate with `net.ListenUDP` were compared
+with `scripts/bench/ab-interleaved.sh`, which alternates the two binaries on
+every trial against a prebuilt image so host drift cancels out (8 trials per
+stream each):
 
 | Streams | reuseport median | net.ListenUDP median | paired mean delta |
 | ------: | ---------------: | -------------------: | ----------------: |
@@ -113,8 +116,10 @@ drift cancels out (8 trials per stream each):
 
 The medians are identical at one stream and the paired deltas are small and of
 opposite sign, i.e. within noise. `SO_REUSEPORT` is a bind-time flag with no
-effect on the steady-state datapath, so this is the expected result. The
-ownership guarantee is worth more than an unmeasurable throughput difference.
+effect on the steady-state datapath, so this is the expected result either
+way. A separate multi-socket concurrent-receiver prototype (N sockets, tested
+on the dedicated host below) was also within noise and was not adopted; the
+restored design is the original single `reuseport.ListenPacket` socket.
 
 ### WireGuard version
 
@@ -407,7 +412,10 @@ boots alternating base/prototype per trial, TUN MTU 1420, CPU capture on),
 within interleaved noise here — with batched `recvmmsg`, UDP receive
 syscalls are not the server bottleneck (consistent with the earlier
 shared-host A/B that found no cost to dropping `SO_REUSEPORT`), so the
-single-socket design stays and no flagged option was adopted. The next
+multi-socket prototype was not adopted and no flagged multi-socket option
+was added. Per owner decision, the shipped foundation remains a **single**
+`SO_REUSEPORT` socket via `reuseport.ListenPacket` (restored as above; the
+prototype's extra sockets are the part not adopted). The next
 identified bottlenecks are the serialized TUN write/GRO path in
 `NativeTun.Write` and the single `forwardOutbound` goroutine; parallelizing
 receive further from here would only make sense as future work together
@@ -468,8 +476,9 @@ podman run --rm "$IMAGE" iperf3 --version
 
 Datapath code cannot explain a slowdown between runs: `udp_batch.go` and
 `udp_gso.go` are identical from `36352cd` to HEAD (empty `git diff`), the
-`tunnel.go` hunks in that range touch no forwarding function (imports and
-the reuseport removal, the socket bind, and auth/session bookkeeping), and
+`tunnel.go` hunks in that range touch no forwarding function (imports, the
+socket-bind changes — reuseport removal and its later owner-decision
+restore — and auth/session bookkeeping), and
 since `8988d3b` the datapath is byte-identical apart from a comment.
 
 The paired evidence agrees. The interleaved v1-vs-v2 A/B (see the regression
@@ -606,8 +615,8 @@ bar for even proposing one.
 
 ### Datapath regression check (control-path hardening)
 
-The auth rate limiter, allocation-light auth parser, and `net.ListenUDP`
-change touch only the control path and the socket bind, but were verified
+The auth rate limiter, allocation-light auth parser, and socket-bind change
+made in that pass touch only the control path and the socket bind, but were verified
 against the datapath anyway with `scripts/bench/ab-interleaved.sh`
 (pre-`8988d3b` binary as base, current binary as candidate, alternating per
 trial, 16 paired trials per stream count across two rounds):

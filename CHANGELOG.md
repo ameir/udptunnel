@@ -36,9 +36,13 @@ changes listed below, including a breaking configuration rename.
 * The unauthenticated `auth|` control path now rate-limits each source
   address with a token bucket, and requests with an unknown secret are
   dropped silently instead of answered with `deny|`.
-* The server socket now binds with `net.ListenUDP` instead of
-  `SO_REUSEPORT`, so a second instance on the same port fails at startup
-  instead of silently sharing traffic.
+* The UDP socket binds with `reuseport.ListenPacket` (`SO_REUSEPORT`,
+  `github.com/libp2p/go-reuseport` v0.4.0) as a single socket, as upstream
+  did — restored per owner decision after an interim `net.ListenUDP`
+  change. The accepted trade-off: a second same-euid instance on the same
+  port can bind silently instead of failing at startup. (A multi-socket
+  concurrent-receiver prototype was measured on a dedicated host, found
+  within noise, and not adopted.)
 * `build.sh` now uses the fixed `udptunnel-<arch>` release asset names
   regardless of the checkout directory name, and stamps `main.version`
   from the exact git tag, `$VERSION`, or `devel`.
