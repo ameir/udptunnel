@@ -219,7 +219,7 @@ IPv4-mapped IPv6 literals).
 
 `README.md` documents all 13 `TunnelConfig` fields (adding `MTU`,
 `CPUProfile`, and `CPUProfileSeconds`, plus `HeartbeatInterval` and
-`TunnelNetwork` bounds) and clarifies that `DisableGsoGro` controls offload on
+`TunnelNetwork` bounds) and clarifies that `EnableGsoGro` controls offload on
 the outer UDP socket rather than the TUN device.
 
 ### 22. [FIXED] Minor / maintainability

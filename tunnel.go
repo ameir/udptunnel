@@ -52,7 +52,7 @@ type tunnel struct {
 	tunMTU            int
 	netAddr           string
 	beatInterval      time.Duration
-	disableGsoGro     bool
+	enableGsoGro      bool
 	cpuProfile        string
 	cpuProfileSeconds int
 
@@ -344,7 +344,7 @@ func (t *tunnel) run(ctx context.Context) {
 		t.log.Printf("failed to set write buffer size: %v", err)
 	}
 
-	gsoEnabled := !t.disableGsoGro
+	gsoEnabled := t.enableGsoGro
 	if gsoEnabled {
 		if err := enableUDPGRO(sock); err != nil {
 			// UDP_GRO is a receive-side hint and only takes effect for datagrams
@@ -645,7 +645,7 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 // with GRO before it writes to the kernel.
 func (t *tunnel) forwardInbound(ctx context.Context, iface tun.Device, sock *net.UDPConn, pf *protocolFilter) {
 	batch := tunBatchSize(iface)
-	receiver := newUDPBatchReceiver(sock, !t.disableGsoGro, virtioNetHdrLen)
+	receiver := newUDPBatchReceiver(sock, t.enableGsoGro, virtioNetHdrLen)
 
 	// writeBufs collects the packet slices handed to one device Write. Each
 	// retains virtioNetHdrLen bytes of capacity in front, which the device uses

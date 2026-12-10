@@ -270,9 +270,10 @@ field names are ignored rather than rejected, so check the daemon's
   `docs/BENCHMARKS.md`. Keep the `1420` default on 1500-MTU, WAN, and
   consumer-router paths, where jumbo packets are likely unsupported and
   would fragment or be dropped.
-* `DisableGsoGro`: Optional boolean. Leave it as `false` unless you need to
-  disable GSO/GRO offload on the **outer UDP socket** for kernel or environment
-  compatibility. The TUN device's own offload path is always enabled.
+* `EnableGsoGro`: Optional boolean, enabled by default. Set it to `false`
+  only if you need to disable GSO/GRO offload on the **outer UDP socket**
+  for kernel or environment compatibility. The TUN device's own offload
+  path is always enabled.
 * `CPUProfile`, `CPUProfileSeconds`: Optional diagnostics. `CPUProfile` is a
   path to write a pprof CPU profile to. `CPUProfileSeconds` only takes effect
   together with `CPUProfile`: when positive, it stops the profile
@@ -344,7 +345,7 @@ every 30 seconds for packets it rejected.
   daemon actually got. The daemon only logs a warning if the request fails, so
   check startup logs.
 
-* **Keep GSO/GRO on unless it breaks.** `DisableGsoGro` defaults to `false`
+* **Keep GSO/GRO on unless it breaks.** `EnableGsoGro` defaults to `true`
   and coalesces up to 64 datagrams per send. On a 1500-byte path this is not a
   marginal tweak: measured through the tunnel on the reference setup in
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md), turning it off drops throughput
@@ -353,7 +354,7 @@ every 30 seconds for packets it rejected.
   datapath. OpenWrt kernels may lack UDP_SEGMENT or UDP_GRO; the daemon logs
   `UDP_GRO unavailable` and falls back to ordinary datagrams when a coalesced
   send is rejected, so an unsupported kernel degrades safely. Only set
-  `DisableGsoGro` if you hit a kernel or middlebox that rejects the offloads
+  `EnableGsoGro` to `false` if you hit a kernel or middlebox that rejects the offloads
   while the automatic fallback is not working. Keep the default 1420-byte MTU:
   1472 is the largest value that fits a 1500-byte path, and the gain from it is
   within noise because packet count is not the bottleneck here.

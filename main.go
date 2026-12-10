@@ -136,9 +136,9 @@ type TunnelConfig struct {
 	// The default value is 30.
 	HeartbeatInterval *uint
 
-	// DisableGsoGro disables Generic Segmentation Offload (GSO) and Generic
-	// Receive Offload (GRO) on the outer UDP socket. When enabled (the
-	// default), runs of equally sized packets for one peer are sent as a
+	// EnableGsoGro enables Generic Segmentation Offload (GSO) and Generic
+	// Receive Offload (GRO) on the outer UDP socket. It is enabled by
+	// default: runs of equally sized packets for one peer are sent as a
 	// single UDP_SEGMENT super-packet, and the peer's coalesced datagrams are
 	// accepted with UDP_GRO.
 	//
@@ -150,9 +150,9 @@ type TunnelConfig struct {
 	// throughput roughly 3.6-fold (~4.7 to ~1.3 Gbit/s at both 1 and 4
 	// streams on the setup in docs/BENCHMARKS.md).
 	//
-	// Disable this only if you encounter compatibility issues with a kernel
-	// that does not support UDP offloads.
-	DisableGsoGro bool
+	// Set this to false only if you encounter compatibility issues with a
+	// kernel that does not support UDP offloads.
+	EnableGsoGro bool
 
 	// MTU is the MTU of the tunnel device. The default is 1420, which is safe
 	// across tunnels and PPPoE. On a path with a 1500-byte MTU, 1472 is the
@@ -193,8 +193,11 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		}
 	}
 
-	// Load configuration file.
-	var config TunnelConfig
+	// Load configuration file. EnableGsoGro is preset to true before
+	// decoding so an omitted field means enabled (a plain zero-value bool
+	// would silently disable GSO/GRO for every existing config), while an
+	// explicit false in JSON still disables it.
+	config := TunnelConfig{EnableGsoGro: true}
 	c, err := os.ReadFile(conf)
 	if err != nil {
 		logger.Fatalf("unable to read config: %v", err)
@@ -279,7 +282,7 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		tunMTU:            config.MTU,
 		netAddr:           config.Server,
 		beatInterval:      plan.beatInterval,
-		disableGsoGro:     config.DisableGsoGro,
+		enableGsoGro:      config.EnableGsoGro,
 		secret:            config.Secret,
 		noServerRoute:     config.NoServerRoute,
 		log:               logger,

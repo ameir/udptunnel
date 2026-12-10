@@ -27,6 +27,10 @@ changes listed below, including a breaking configuration rename.
 
 * Configuration field `NetworkAddress` renamed to `Server`. Existing config
   files must be updated to the new key; the old key is ignored.
+* Configuration field `DisableGsoGro` renamed to `EnableGsoGro` (positive
+  form, enabled by default; omitting it still enables GSO/GRO). Migrate
+  `DisableGsoGro: true` to `EnableGsoGro: false`; the old key is removed
+  with no compatibility alias.
 * Go module path changed from `github.com/dsnet/udptunnel` to
   `github.com/ameir/udptunnel`, so documented `go install` commands pull
   this fork.

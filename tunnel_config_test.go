@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -502,6 +503,33 @@ func TestConfigUsesServerField(t *testing.T) {
 			}
 			if config.Server != tt.want {
 				t.Fatalf("Server = %q, want %q", config.Server, tt.want)
+			}
+		})
+	}
+}
+
+// TestEnableGsoGroDefaultsViaLoadConfig proves the preset-true handling in
+// loadConfig: omitted means enabled, explicit true means enabled, explicit
+// false means disabled, at the tunnel field the datapath consumes.
+func TestEnableGsoGroDefaultsViaLoadConfig(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"omitted enables", `{"Server":"example.com:8000","Secret":"alice:hunter2"}`, true},
+		{"explicit true enables", `{"Server":"example.com:8000","Secret":"alice:hunter2","EnableGsoGro":true}`, true},
+		{"explicit false disables", `{"Server":"example.com:8000","Secret":"alice:hunter2","EnableGsoGro":false}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(tt.raw), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			tunn, _, closer := loadConfig(path)
+			defer closer()
+			if tunn.enableGsoGro != tt.want {
+				t.Fatalf("enableGsoGro = %v, want %v", tunn.enableGsoGro, tt.want)
 			}
 		})
 	}

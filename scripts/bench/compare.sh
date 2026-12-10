@@ -368,10 +368,10 @@ cat >"$WORK/cli.json" <<EOF
 {"Server":"$SRV_IP:$PORT","Secret":"bench:bench","NoServerRoute":true}
 EOF
 cat >"$WORK/srv-nogso.json" <<EOF
-{"TunnelAddress":"10.0.0.1","TunnelNetwork":"10.0.0.0/24","Server":":$PORT","AllowedClients":["bench:bench"],"DisableGsoGro":true}
+{"TunnelAddress":"10.0.0.1","TunnelNetwork":"10.0.0.0/24","Server":":$PORT","AllowedClients":["bench:bench"],"EnableGsoGro":false}
 EOF
 cat >"$WORK/cli-nogso.json" <<EOF
-{"Server":"$SRV_IP:$PORT","Secret":"bench:bench","NoServerRoute":true,"DisableGsoGro":true}
+{"Server":"$SRV_IP:$PORT","Secret":"bench:bench","NoServerRoute":true,"EnableGsoGro":false}
 EOF
 cp "$REPO/scripts/bench/wguapi.py" "$WORK/wguapi.py"
 
