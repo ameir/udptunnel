@@ -471,9 +471,11 @@ a substitute for WireGuard.
   (`modprobe tun`) and rerun as root.
 * **`ip link error` / `ip addr error` / `ip route ...: executable file not
   found`** — `iproute2` is not installed or `ip` is not on `$PATH`.
-* **The client exits with `server denied this client`** — its `Secret` is not
-  in the server's `AllowedClients`, or is malformed. A denial is terminal on
-  purpose; fix the config and restart.
+* **The client never gets a tunnel address** — its `Secret` is not in the
+  server's `AllowedClients`, or is malformed. The server drops an unknown
+  secret silently (so a spoofer cannot probe the allow-list), so the client
+  retries every couple of seconds instead of being told why. Check the server's
+  `loaded config` line and `AllowedClients`, and the client's `Secret`.
 * **`HeartbeatInterval must be at most 60 seconds`** — the server expires a
   client after 90 seconds, so longer heartbeats are refused. Lower the value.
 * **`MTU ... is larger than ...`** — the MTU exceeds 65507, the largest IP
