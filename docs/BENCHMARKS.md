@@ -58,9 +58,11 @@ both are bound by userspace forwarding work.
   shown. This counts user + system CPU charged to each container cgroup
   (tunnel daemon or wireguard-go plus iperf3) and is a **lower bound** on
   host CPU cost: host bridge/kernel work not charged to either container
-  cgroup is missed. Cores per Gbit/s = container cores / receiver
-  throughput. The CSV also carries iperf3's own reported per-process CPU
-  percent per end (secondary; it excludes the tunnel forwarders).
+  cgroup is missed. Cores per Gbit/s is computed per trial (container
+  cores / receiver throughput for that trial); the column shows the median
+  of those per-trial ratios. The CSV also carries iperf3's own reported
+  per-process CPU percent per end (secondary; it excludes the tunnel
+  forwarders).
 
 Profile/allocations, in one line each: under saturating load the daemon
 profile is syscall-dominated (`Syscall6` roughly two-thirds of samples,
