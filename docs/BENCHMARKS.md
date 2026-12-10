@@ -24,16 +24,21 @@ the absolute Gbit/s, as the result.
 
 | Implementation     | Streams | Median | Range        | vs. wireguard-go (median) |
 | ------------------ | ------: | -----: | ------------ | ------------------------: |
-| `udptunnel` (GSO)  |       1 | 3.49   | 3.26 – 4.10  |                     +34%  |
-| `udptunnel` (GSO)  |       4 | 3.79   | 3.66 – 3.99  |                     +52%  |
-| `udptunnel` (noGSO)|       1 | 1.72   | 1.71 – 1.77  |                     −34%  |
-| `udptunnel` (noGSO)|       4 | 1.73   | 1.64 – 1.80  |                     −31%  |
-| `wireguard-go`     |       1 | 2.61   | 2.55 – 2.74  |                       —   |
-| `wireguard-go`     |       4 | 2.50   | 2.28 – 2.70  |                       —   |
+| `udptunnel` (GSO)  |       1 | 3.85   | 3.77 – 4.10  |                     +45%  |
+| `udptunnel` (GSO)  |       4 | 3.59   | 3.51 – 4.03  |                     +69%  |
+| `udptunnel` (noGSO)|       1 | 1.60   | 1.59 – 1.66  |                     −40%  |
+| `udptunnel` (noGSO)|       4 | 1.72   | 1.69 – 1.76  |                     −19%  |
+| `wireguard-go`     |       1 | 2.65   | 2.55 – 2.72  |                       —   |
+| `wireguard-go`     |       4 | 2.12   | 2.01 – 2.76  |                       —   |
 
 All values are Gbit/s at the iperf3 receiver, 3 trials of 5 s each. Turning GSO
-on versus off is a 2.0–2.2× difference for udptunnel; that ratio is the most
+on versus off is a 2.1–2.4× difference for udptunnel; that ratio is the most
 reliable number here because it comes from the same implementation and topology.
+The absolute values drift between runs of the whole matrix (an earlier run of
+this same harness gave udptunnel GSO 3.49/3.79 and wireguard-go 2.61/2.50), so
+read them as "a few Gbit/s in this loopback setup", not as a precise figure. The
+four-stream wireguard-go number has the widest spread (2.01–2.76); a single run
+of it should not be trusted to a few percent.
 
 > **These numbers are not a security or feature comparison.** udptunnel is
 > faster partly because it does **no encryption**; WireGuard authenticates and
@@ -116,12 +121,12 @@ ranges over 3 trials:
 
 | Implementation      | Streams | Median | Min  | Max  |
 | ------------------- | ------: | -----: | ---: | ---: |
-| `udptunnel-gso`     |       1 | 3.49   | 3.26 | 4.10 |
-| `udptunnel-gso`     |       4 | 3.79   | 3.66 | 3.99 |
-| `udptunnel-nogso`   |       1 | 1.72   | 1.71 | 1.77 |
-| `udptunnel-nogso`   |       4 | 1.73   | 1.64 | 1.80 |
-| `wireguard-go`      |       1 | 2.61   | 2.55 | 2.74 |
-| `wireguard-go`      |       4 | 2.50   | 2.28 | 2.70 |
+| `udptunnel-gso`     |       1 | 3.85   | 3.77 | 4.10 |
+| `udptunnel-gso`     |       4 | 3.59   | 3.51 | 4.03 |
+| `udptunnel-nogso`   |       1 | 1.60   | 1.59 | 1.66 |
+| `udptunnel-nogso`   |       4 | 1.72   | 1.69 | 1.76 |
+| `wireguard-go`      |       1 | 2.65   | 2.55 | 2.72 |
+| `wireguard-go`      |       4 | 2.12   | 2.01 | 2.76 |
 
 All values in Gbit/s at the iperf3 receiver.
 
@@ -135,7 +140,7 @@ All values in Gbit/s at the iperf3 receiver.
 | Go toolchain    | `go1.27.0 linux/amd64`                                       |
 | Container tool  | `podman 6.2.1` (rootless)                                    |
 | Image           | `docker.io/library/ubuntu:24.04`                             |
-| udptunnel rev   | `de65b30` (branch `ameir/release-readiness`)                 |
+| udptunnel rev   | `e18c29d` (branch `ameir/release-readiness`)                 |
 | wireguard-go    | `v0.0.0-20261024220952-b3bc704ef0ee` (v0.0.20250522)         |
 | TUN MTU         | 1420                                                         |
 | Socket buffers  | 4 MiB request granted (`net.core.{r,w}mem_max` = 4 MiB)      |
