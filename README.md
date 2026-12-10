@@ -17,9 +17,25 @@ rules as a secondary measure to restrict malicious traffic.
 
 This only supports Linux.
 
-## Usage ##
+## Prerequisites ##
 
-Build the daemon:
+* **Linux** on both endpoints, with the `tun` kernel module or a built-in
+  `/dev/net/tun` device. The daemon creates a TUN interface and configures it,
+  so check `ls /dev/net/tun` first.
+* **Root or `CAP_NET_ADMIN`.** Creating a TUN device and adding addresses and
+  routes needs it. The daemon does not drop privileges after setup (see
+  [Security model and limitations](#security-model-and-limitations)).
+* **`iproute2`** (`ip`) on `$PATH`. The daemon runs `ip link`, `ip addr`, and
+  `ip route` to configure the interface and the server route. It is not part of
+  the daemon; install the `iproute2` package.
+* **A Go toolchain (1.26 or newer)** only if you build from source. Released
+  binaries are static and need no Go at runtime.
+* **`iperf3`** (optional) only if you want to measure throughput; see
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Build ##
+
+Build with the Go toolchain directly:
 
 ```
 go install github.com/dsnet/udptunnel@latest
@@ -31,8 +47,15 @@ Or build release binaries for Linux amd64, armv7, and arm64 from a checkout:
 ./build.sh
 ```
 
-The build script writes binaries to `dist/` and creates `dist/sha256sum.txt`.
+The build script writes static binaries to `dist/` and creates
+`dist/sha256sum.txt`. For a local development build that is not installed to
+`$GOPATH/bin`:
 
+```
+go build -o udptunnel .
+```
+
+## Usage ##
 Create a server configuration file:
 
 ```javascript
@@ -299,8 +322,9 @@ every 30 seconds for packets it rejected.
 
 * **Keep GSO/GRO on unless it breaks.** `DisableGsoGro` defaults to `false`
   and coalesces up to 64 datagrams per send. On a 1500-byte path this is not a
-  marginal tweak: measured through the tunnel, turning it off drops throughput
-  from ~3.8-4.2 Gbit/s to ~1.6 Gbit/s, roughly 2.4-2.6x slower at both 1 and 4
+  marginal tweak: measured through the tunnel on the reference setup in
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md), turning it off drops throughput
+  from ~3.3-4.1 Gbit/s to ~1.6-1.8 Gbit/s, about 2x slower at both 1 and 4
   streams, because the syscall count rather than the byte count dominates the
   datapath. OpenWrt kernels may lack UDP_SEGMENT or UDP_GRO; the daemon logs
   `UDP_GRO unavailable` and falls back to ordinary datagrams when a coalesced
@@ -399,3 +423,77 @@ TCP `rmem`/`wmem` and BBR settings for a single fast flow; applying them only on
 the VPS and router does not widen an end-to-end TCP window. Check the result
 with `ss -u -a -m` while the tunnel is running and `netstat -su` for
 `RcvbufErrors`.
+
+## Security model and limitations ##
+
+udptunnel is a **cleartext** point-to-point tunnel with a weak client
+allow-list. Read this before exposing it.
+
+* **No encryption or integrity.** TUN traffic is sent ad-verbatim over UDP.
+  Anyone who can observe or alter the path can read or modify every packet.
+  Run a secure protocol (SSH, TLS, WireGuard, IPsec, ...) *inside* the tunnel;
+  do not treat udptunnel as a VPN in the WireGuard/OpenVPN sense.
+* **Secrets are not authentication.** `AllowedClients`/`Secret` are sent in
+  cleartext and matched as plain strings. They keep unrelated hosts from
+  trivially writing into your tunnel device; they do not stop an observer or an
+  on-path attacker, who can replay or rewrite them. The `user:pass` form exists
+  so the server can log a client name without logging the password.
+* **The packet-magic / challenge logic only deters spoofing and blind
+  off-path injection.** It does not stop a man-in-the-middle. See `ISSUES.md`
+  for the precise guarantees and their limits.
+* **The server can route between its clients.** A client can reach another
+  client's assigned address. The protocol filter only drops IPv6, non-TCP/UDP/
+  ICMP datagrams, and truncated packets; it is not a firewall between clients.
+  Add firewall rules on each host for defence in depth.
+* **Root for the process lifetime.** The daemon creates the TUN device and runs
+  `ip`, and never drops privileges (blocked upstream on privilege-separation
+  support in Go). Run it as a dedicated, otherwise-unprivileged account that is
+  granted only `CAP_NET_ADMIN`.
+
+## Benchmarks ##
+
+Throughput compared with userspace WireGuard, with full methodology and the
+commands to reproduce it, is in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Short
+version: on the documented machine udptunnel forwards a single iperf3 TCP
+stream faster than `wireguard-go`, largely because it does no crypto; it is not
+a substitute for WireGuard.
+
+## Troubleshooting ##
+
+* **`error creating tun device: operation not permitted`** — you are not root
+  and lack `CAP_NET_ADMIN`, or `/dev/net/tun` is missing. Load the `tun` module
+  (`modprobe tun`) and rerun as root.
+* **`ip link error` / `ip addr error` / `ip route ...: executable file not
+  found`** — `iproute2` is not installed or `ip` is not on `$PATH`.
+* **The client exits with `server denied this client`** — its `Secret` is not
+  in the server's `AllowedClients`, or is malformed. A denial is terminal on
+  purpose; fix the config and restart.
+* **`HeartbeatInterval must be at most 60 seconds`** — the server expires a
+  client after 90 seconds, so longer heartbeats are refused. Lower the value.
+* **`MTU ... is larger than ...`** — the MTU exceeds 65507, the largest IP
+  packet that fits in one UDP datagram. Use the default 1420 unless you have a
+  reason not to.
+* **Traffic works one way but not the other** — check that each side's
+  `AllowedClients`/`Secret` match, that the server's UDP port is reachable, and
+  that no host firewall drops the UDP underlay. `ping 10.0.0.1` from the client
+  is the first thing to try.
+* **All traffic through the tunnel loops** — you replaced the default route
+  but disabled the server-route pin (`NoServerRoute: true`). Either let the
+  client pin the route or add the host route yourself; see [Routing](#routing).
+* **A stale `/32` route to the server after a crash** — the pin is removed on
+  clean shutdown but not after `SIGKILL`; remove it with
+  `ip route del <server>/32`.
+
+## Contributing ##
+
+* Run `gofmt -l .`, `go vet ./...`, and `go test -race ./...` before sending a
+  change; all three must be clean.
+* Add a test for every bug you fix. The datapath, config parsing, and hot-path
+  allocation behaviour have direct tests; keep them passing.
+* Keep commits focused and messages in the imperative mood.
+* This project is Linux-only by design. Do not add platform abstractions for
+  other operating systems without discussing the scope first.
+
+## License ##
+
+BSD 3-Clause. See [LICENSE.md](LICENSE.md).

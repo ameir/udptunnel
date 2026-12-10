@@ -1,2 +1,13 @@
+# Build output from build.sh and plain `go build`.
 dist/
 /udptunnel
+/udptunnel.exe
+
+# Go test and profile artifacts.
+*.test
+*.out
+*.prof
+
+# Editor and OS noise.
+*.swp
+.DS_Store

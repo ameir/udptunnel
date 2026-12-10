@@ -147,8 +147,8 @@ type TunnelConfig struct {
 	// super-packets into ordinary datagrams before they reach the network.
 	// The syscall count is what this saves, and it dominates: measured
 	// end-to-end with iperf3 through the tunnel on a 1500-byte path,
-	// disabling it drops throughput from ~3.8-4.2 to ~1.6 Gbit/s, about
-	// 2.4-2.6x slower at both 1 and 4 streams.
+	// disabling it roughly halves throughput (~3.3-4.1 to ~1.6-1.8 Gbit/s at
+	// both 1 and 4 streams on the setup in docs/BENCHMARKS.md).
 	//
 	// Disable this only if you encounter compatibility issues with a kernel
 	// that does not support UDP offloads.
