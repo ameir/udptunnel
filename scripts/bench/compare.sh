@@ -22,8 +22,24 @@
 #   TRIALS=5 DURATION=10 scripts/bench/compare.sh
 #   MTU=1420 scripts/bench/compare.sh   # ethernet+TUN MTU for every leg (default 1420)
 #   SKIP_RAW=1 scripts/bench/compare.sh # skip the no-tunnel baseline leg
+#   INTERLEAVE=1 scripts/bench/compare.sh
+#                                       # interleaved mode (recommended for
+#                                       # headline numbers): for each stream
+#                                       # count, every trial round boots every
+#                                       # leg fresh and runs one trial per leg,
+#                                       # with the starting leg rotated by
+#                                       # trial and stream count so order
+#                                       # effects balance. Legs sharing a
+#                                       # (streams,trial) pair are paired
+#                                       # samples taken adjacently in time, so
+#                                       # host drift cancels in paired
+#                                       # deltas/ratios. Slower (one boot per
+#                                       # trial) but the sequential default
+#                                       # confounds leg with time-of-day drift.
 #
 # Output is CSV on stdout: implementation,streams,trial,gbits_per_sec
+# In interleaved mode `trial` is the round number: legs with the same
+# streams+trial were measured adjacently in that round.
 #
 # Caveats (also in docs/BENCHMARKS.md): this measures userspace forwarding
 # between two containers on one physical host over a virtual bridge, not a
@@ -211,6 +227,61 @@ run_matrix() {
   done
 }
 
+# boot_leg <implementation>: fresh containers+network for one leg, then wait
+# until it answers. Used by interleaved mode (one boot per trial).
+boot_leg() {
+  local impl=$1
+  case "$impl" in
+    raw) start_raw; wait_raw ;;
+    udptunnel-gso) start_udptunnel srv.json cli.json; wait_tunnel ;;
+    udptunnel-nogso) start_udptunnel srv-nogso.json cli-nogso.json; wait_tunnel ;;
+    wireguard-go) start_wireguard; wait_tunnel ;;
+    *) echo "unknown leg: $impl" >&2; exit 1 ;;
+  esac
+}
+
+# one_trial <implementation> <streams> <trial>: a single iperf3 run against
+# the currently booted leg. Mirrors the inner loop of run_matrix.
+one_trial() {
+  local impl=$1 p=$2 trial=$3 target=$4 gbps
+  podman exec bench-srv sh -c 'pkill iperf3 2>/dev/null || true' || true
+  podman exec bench-cli sh -c 'pkill iperf3 2>/dev/null || true' || true
+  podman exec bench-srv iperf3 -s -1 -D >/dev/null 2>&1
+  sleep 1
+  gbps=$(podman exec bench-cli iperf3 -f g -c "$target" -t "$DURATION" -P "$p" 2>/dev/null \
+    | awk '/receiver/ {print $(NF-2)}' | tail -1)
+  echo "$impl,$p,$trial,$gbps"
+}
+
+# run_interleaved: INTERLEAVE=1 mode. For each stream count, each trial round
+# boots every leg fresh and runs one trial per leg, so legs are measured
+# adjacently in time and host drift affects all of them alike. The starting
+# leg rotates by (trial + streams) so no leg is systematically first/last.
+# Rows sharing (streams,trial) form a paired round for delta/ratio analysis.
+run_interleaved() {
+  local -a legs=()
+  if [ -z "${SKIP_RAW:-}" ]; then legs+=(raw); fi
+  legs+=(udptunnel-gso udptunnel-nogso wireguard-go)
+  local n=${#legs[@]}
+  for p in 1 4; do
+    for trial in $(seq 1 "$TRIALS"); do
+      local offset=$(( (trial + p) % n ))
+      local -a order=()
+      local i
+      for i in $(seq 0 $((n - 1))); do
+        order+=("${legs[$(( (offset + i) % n ))]}")
+      done
+      for impl in "${order[@]}"; do
+        log "interleaved streams=$p trial=$trial leg=$impl order: ${order[*]}"
+        boot_leg "$impl"
+        local target=10.0.0.1
+        if [ "$impl" = raw ]; then target="$SRV_IP"; fi
+        one_trial "$impl" "$p" "$trial" "$target"
+      done
+    done
+  done
+}
+
 cat >"$WORK/srv.json" <<EOF
 {"TunnelAddress":"10.0.0.1","TunnelNetwork":"10.0.0.0/24","Server":":$PORT","AllowedClients":["bench:bench"]}
 EOF
@@ -227,26 +298,31 @@ cp "$REPO/scripts/bench/wguapi.py" "$WORK/wguapi.py"
 
 echo "implementation,streams,trial,gbits_per_sec"
 
-if [ -z "${SKIP_RAW:-}" ]; then
-  log "raw baseline (no tunnel, bridge MTU $MTU)"
-  start_raw
-  wait_raw
-  run_matrix raw "$SRV_IP"
+if [ "${INTERLEAVE:-0}" = "1" ]; then
+  log "interleaved mode: fresh boot per leg per trial, rotated start leg"
+  run_interleaved
+else
+  if [ -z "${SKIP_RAW:-}" ]; then
+    log "raw baseline (no tunnel, bridge MTU $MTU)"
+    start_raw
+    wait_raw
+    run_matrix raw "$SRV_IP"
+  fi
+
+  log "udptunnel (GSO/GRO on)"
+  start_udptunnel srv.json cli.json
+  wait_tunnel
+  run_matrix udptunnel-gso
+
+  log "udptunnel (GSO/GRO off)"
+  start_udptunnel srv-nogso.json cli-nogso.json
+  wait_tunnel
+  run_matrix udptunnel-nogso
+
+  log "wireguard-go"
+  start_wireguard
+  wait_tunnel
+  run_matrix wireguard-go
 fi
-
-log "udptunnel (GSO/GRO on)"
-start_udptunnel srv.json cli.json
-wait_tunnel
-run_matrix udptunnel-gso
-
-log "udptunnel (GSO/GRO off)"
-start_udptunnel srv-nogso.json cli-nogso.json
-wait_tunnel
-run_matrix udptunnel-nogso
-
-log "wireguard-go"
-start_wireguard
-wait_tunnel
-run_matrix wireguard-go
 
 log "done"
