@@ -379,6 +379,40 @@ read as within-topology ratios, not code effects. Neither tunnel is
 link-bound here either (raw P=4 used ~87% of the 8 threads for the bridge
 alone; both tunnels saturate their userspace forwarders at ~4–5 Gbit/s).
 
+#### SO_REUSEPORT multi-socket receive experiment (not adopted)
+
+On this host only, a prototype tested whether concurrent UDP receiving
+scales the server: N=4 `SO_REUSEPORT` sockets bound to the same port, each
+with its own `forwardInbound` receiver goroutine (its own batch-receiver
+buffers), the first socket retained as the sender/reply socket, and the
+client kept single-socket so session affinity is preserved. Session/auth
+lookups are mutex-guarded, the protocol filter is stateless, and TUN writes
+serialize inside the wireguard library (`NativeTun.Write` holds its
+`writeOpMu` around the GRO table), so no new locking was needed on those
+paths; `go test -race ./...` passed on the prototype copy. The prototype
+was built and measured only in the dedicated host's tree copy; its patch is
+retained outside this tree (`/tmp/opencode/bench-dedicated/reuseport-proto.patch`
+locally and `~/reuseport-proto.patch` on the dedicated host) and was not
+committed or adopted.
+
+Method: interleaved paired A/B on this host (performance governor, fresh
+boots alternating base/prototype per trial, TUN MTU 1420, CPU capture on),
+5 paired rounds at each of P=1 and P=4. Results: at P=1 base median
+4.73 [4.68–4.78] vs prototype 4.77 [4.70–4.80] Gbit/s (paired deltas
++0.08, +0.05, −0.08, +0.05, +0.06; mean paired ratio 1.007); at P=4 base
+4.59 [4.50–4.69] vs prototype 4.60 [4.57–4.74] (deltas −0.07, +0.09, +0.07,
+−0.03, +0.15; mean ratio 1.009). Container CPU was essentially identical
+(~3.0 total cores at P=1 and ~3.08 at P=4 for both variants,
+~0.63–0.68 cores/Gbit/s). Conclusion: multi-socket concurrent receiving is
+within interleaved noise here — with batched `recvmmsg`, UDP receive
+syscalls are not the server bottleneck (consistent with the earlier
+shared-host A/B that found no cost to dropping `SO_REUSEPORT`), so the
+single-socket design stays and no flagged option was adopted. The next
+identified bottlenecks are the serialized TUN write/GRO path in
+`NativeTun.Write` and the single `forwardOutbound` goroutine; parallelizing
+receive further from here would only make sense as future work together
+with parallel TUN readers/writers, which this experiment does not attempt.
+
 ### Environment and setup used for the shared-host numbers above
 
 | Item            | Value                                                        |
