@@ -187,7 +187,11 @@ exec sleep infinity'
 wait_raw() {
   log "waiting for raw bridge reachability"
   for _ in $(seq 1 180); do
-    if podman exec bench-cli ping -c1 -W1 "$SRV_IP" >/dev/null 2>&1; then
+    # Require iperf3/ip too, not just ping: the containers install packages
+    # on boot, and ping can succeed (if present in the base image) while
+    # apt is still running, which would race the first iperf3 trial.
+    if podman exec bench-cli sh -c 'command -v iperf3 >/dev/null && command -v ip >/dev/null' 2>/dev/null &&
+       podman exec bench-cli ping -c1 -W1 "$SRV_IP" >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
