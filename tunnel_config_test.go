@@ -5,8 +5,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/netip"
+	"os"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -356,6 +360,125 @@ func TestPlanConfig(t *testing.T) {
 				t.Fatalf("server network = %v, want valid", plan.network)
 			}
 		})
+	}
+}
+
+// TestReadmeConfigExamples decodes every JSON example in the README with
+// DisallowUnknownFields (stricter than loadConfig, which silently drops
+// unknown keys) and runs each through the real validation path: planConfig,
+// plus newServerAuth for the server example. A renamed, removed, or
+// newly-required config field therefore breaks this test instead of
+// silently invalidating the documented examples.
+func TestReadmeConfigExamples(t *testing.T) {
+	data, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatalf("read README: %v", err)
+	}
+	var blocks []string
+	var cur []string
+	inBlock := false
+	for _, line := range strings.Split(string(data), "\n") {
+		switch {
+		case !inBlock && line == "```javascript":
+			inBlock, cur = true, nil
+		case inBlock && line == "```":
+			blocks = append(blocks, strings.Join(cur, "\n"))
+			inBlock = false
+		case inBlock:
+			cur = append(cur, line)
+		}
+	}
+	if len(blocks) != 2 {
+		t.Fatalf("found %d JSON examples in README, want the server and client examples (2)", len(blocks))
+	}
+	var seenServer, seenClient bool
+	for i, block := range blocks {
+		var config TunnelConfig
+		dec := json.NewDecoder(bytes.NewReader([]byte(block)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&config); err != nil {
+			t.Fatalf("README example %d does not decode strictly: %v", i, err)
+		}
+		plan, err := planConfig(&config)
+		if err != nil {
+			t.Fatalf("README example %d rejected by planConfig: %v", i, err)
+		}
+		if plan.serverMode {
+			seenServer = true
+			ip, err := netip.ParseAddr(config.TunnelAddress)
+			if err != nil || !ip.Is4() {
+				t.Fatalf("README example %d: TunnelAddress %q is not valid IPv4", i, config.TunnelAddress)
+			}
+			if _, err := newServerAuth(config.AllowedClients, plan.network, ip.As4()); err != nil {
+				t.Fatalf("README example %d rejected by newServerAuth: %v", i, err)
+			}
+			continue
+		}
+		seenClient = true
+		if plan.beatInterval != 30*time.Second {
+			t.Fatalf("README example %d: client beatInterval = %v, want the documented 30s", i, plan.beatInterval)
+		}
+	}
+	if !seenServer || !seenClient {
+		t.Fatalf("README examples: seenServer=%v seenClient=%v, want one of each", seenServer, seenClient)
+	}
+}
+
+// TestReadmeDocumentsAllConfigFields asserts the Configuration reference in
+// the README names exactly the TunnelConfig fields: every struct field is
+// documented, and every field named in a reference bullet exists in code.
+func TestReadmeDocumentsAllConfigFields(t *testing.T) {
+	data, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatalf("read README: %v", err)
+	}
+	text := string(data)
+	start := strings.Index(text, "## Configuration ##")
+	if start < 0 {
+		t.Fatal("README has no Configuration section")
+	}
+	rest := text[start:]
+	end := strings.Index(rest, "\n## ")
+	if end < 0 {
+		t.Fatal("README Configuration section is not terminated by a following heading")
+	}
+	section := rest[:end]
+
+	fields := map[string]bool{}
+	typ := reflect.TypeOf(TunnelConfig{})
+	for i := 0; i < typ.NumField(); i++ {
+		name := typ.Field(i).Name
+		fields[name] = true
+		if !strings.Contains(section, "`"+name+"`") {
+			t.Errorf("TunnelConfig field %s is not documented in the README Configuration section", name)
+		}
+	}
+	for _, line := range strings.Split(section, "\n") {
+		if !strings.HasPrefix(line, "* `") {
+			continue
+		}
+		// Odd-indexed pieces are between backticks. A piece that looks like
+		// a Go exported identifier and names the bullet's field(s) must be a
+		// real TunnelConfig field; other backticked values (numbers,
+		// addresses, commands) are not identifiers and are skipped.
+		parts := strings.Split(line, "`")
+		for i := 1; i < len(parts); i += 2 {
+			tok := parts[i]
+			if tok == "" || tok[0] < 'A' || tok[0] > 'Z' {
+				continue
+			}
+			isIdent := true
+			for j := 1; j < len(tok); j++ {
+				c := tok[j]
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+					isIdent = false
+					break
+				}
+			}
+			if isIdent && !fields[tok] {
+				t.Errorf("README Configuration bullet names %q, which is not a TunnelConfig field", tok)
+			}
+		}
 	}
 }
 
