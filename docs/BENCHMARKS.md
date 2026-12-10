@@ -421,6 +421,65 @@ identified bottlenecks are the serialized TUN write/GRO path in
 receive further from here would only make sense as future work together
 with parallel TUN readers/writers, which this experiment does not attempt.
 
+#### Dedicated round 2 (restored go-reuseport tree)
+
+A second dedicated-host round was run from a fresh copy of the tree at
+`7dd32f8` (code restore `92d84ab`: single-socket `reuseport.ListenPacket`
+via `github.com/libp2p/go-reuseport` v0.4.0, as originally upstream; the
+round-1 prototype copy was discarded and `ReusePortSockets` verified absent
+from the fresh tree). Datapath logic is unchanged from round 1; only the
+listen mechanism differs (plain socket in round 1, `SO_REUSEPORT` single
+socket now). Same host and method as round 1: bare-metal `ov01-iad`, k0s
+present but bypassed and untouched (node Ready before and after), rootless
+Podman 5.7.0 and Go 1.26.8 (left installed from round 1), `udpt-bench:latest`
+from `ubuntu:24.04` with in-container iperf3 3.16, governor `performance`
+on all policies during the runs (previously `schedutil`, restored and
+verified afterwards), socket-buffer maxima 16 MiB, load average 0.05 before
+and 0.04 just before the matrix (2.02 decayed reading after), cumulative
+steal 0.00% before/during/after, 40/40 trials completed.
+
+Round 2 throughput (receiver Gbit/s, medians [ranges], 5 interleaved rounds):
+
+| Implementation | Streams | Median | Range |
+| -------------- | ------: | -----: | ----: |
+| `raw` | 1 | 21.02 | 18.44–21.16 |
+| `raw` | 4 | 69.67 | 62.57–70.90 |
+| `udptunnel-gso` | 1 | 4.72 | 4.68–4.77 |
+| `udptunnel-gso` | 4 | 4.68 | 4.45–4.75 |
+| `udptunnel-nogso` | 1 | 1.31 | 1.30–1.32 |
+| `udptunnel-nogso` | 4 | 1.30 | 1.29–1.31 |
+| `wireguard-go` | 1 | 4.70 | 4.63–4.72 |
+| `wireguard-go` | 4 | 4.40 | 4.37–4.41 |
+
+Paired within rounds: GSO − wireguard-go median ratio 1.01× [0.99–1.02] at
+P=1 (median delta +0.06 Gbit/s, range −0.04 to +0.09 — one round
+wireguard-go ahead) and 1.07× [1.02–1.08] at P=4 (+0.29 Gbit/s);
+GSO/no-GSO median ratios 3.60× at P=1 and 3.57× at P=4.
+
+Round 2 CPU per run (medians [ranges], same definitions as above):
+
+| Implementation | Streams | iperf3 client % | iperf3 server % | Container cores (cli + srv) | % of 8-thread host (total) | Cores per Gbit/s |
+| -------------- | ------: | --------------: | --------------: | --------------------------: | -------------------------: | ---------------: |
+| `raw` | 1 | 100.2 [87.7–100.4] | 82.1 [71.1–83.0] | cli 1.12, srv 0.82; total 1.94 [1.87–2.11] | 24.2 [23.3–26.4] | 0.10 [0.09–0.10] |
+| `raw` | 4 | 376.6 [338.7–391.5] | 338.3 [302.2–345.4] | cli 3.74, srv 3.25; total 7.03 [6.25–7.23] | 87.9 [78.2–90.3] | 0.10 [0.10–0.10] |
+| `udptunnel-gso` | 1 | 15.1 [15.0–15.6] | 43.1 [42.8–43.5] | cli 1.05, srv 1.94; total 3.00 [2.96–3.03] | 37.5 [37.0–37.9] | 0.63 [0.63–0.64] |
+| `udptunnel-gso` | 4 | 13.1 [12.4–13.3] | 45.9 [45.6–46.1] | cli 1.13, srv 1.95; total 3.08 [3.05–3.10] | 38.5 [38.1–38.7] | 0.66 [0.64–0.70] |
+| `udptunnel-nogso` | 1 | 4.5 [4.3–4.5] | 41.1 [39.7–41.8] | cli 1.76, srv 1.64; total 3.39 [3.34–3.44] | 42.4 [41.8–43.0] | 2.58 [2.57–2.63] |
+| `udptunnel-nogso` | 4 | 4.3 [4.3–4.4] | 40.8 [40.2–41.5] | cli 1.74, srv 1.62; total 3.35 [3.34–3.38] | 41.9 [41.8–42.2] | 2.60 [2.55–2.61] |
+| `wireguard-go` | 1 | 16.7 [16.5–17.0] | 20.9 [20.7–20.9] | cli 2.61, srv 3.03; total 5.64 [5.62–5.67] | 70.5 [70.2–70.8] | 1.20 [1.20–1.21] |
+| `wireguard-go` | 4 | 15.7 [15.6–15.7] | 21.0 [20.9–21.2] | cli 2.51, srv 3.01; total 5.52 [5.45–5.56] | 69.0 [68.2–69.5] | 1.26 [1.25–1.26] |
+
+Round 2 vs round 1: every leg median moved by at most 1.3% (P=1: raw
+20.92→21.02, GSO 4.77→4.72, noGSO 1.31→1.31, wireguard-go 4.70→4.70;
+P=4: raw 70.39→69.67, GSO 4.62→4.68, noGSO 1.31→1.30, wireguard-go
+4.40→4.40) and cores/Gbit/s were unchanged to two decimals — within
+interleaved noise, as expected for a bind-time-only change to the listen
+mechanism with identical datapath logic. A round-2 profile at 4.69 Gbit/s
+again showed `Syscall6` flat 67.0% server / 69.6% client, `memmove`
+6.4% / 5.5%, `tun.tcpGRO` cumulative 15.0% (server) and `tun.gsoSplit`
+cumulative 13.4% (client), udptunnel's own flat time ~1–2% per end — the
+same kernel/TUN-library-bound shape as round 1.
+
 ### Environment and setup used for the shared-host numbers above
 
 | Item            | Value                                                        |
