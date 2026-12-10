@@ -35,7 +35,11 @@ const (
 	authPrefix      = "auth|"
 	challengePrefix = "challenge|"
 	assignPrefix    = "assign|"
-	denyPrefix      = "deny|"
+	// denyPrefix is still understood by the client for compatibility with an
+	// older server, but the current server never sends it: an unknown secret is
+	// dropped silently so a spoofer cannot probe the allow-list or use the
+	// server as a reflector.
+	denyPrefix = "deny|"
 
 	challengeTTL = 15 * time.Second
 )
