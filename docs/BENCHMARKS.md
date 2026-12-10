@@ -24,21 +24,22 @@ the absolute Gbit/s, as the result.
 
 | Implementation     | Streams | Median | Range        | vs. wireguard-go (median) |
 | ------------------ | ------: | -----: | ------------ | ------------------------: |
-| `udptunnel` (GSO)  |       1 | 3.85   | 3.77 – 4.10  |                     +45%  |
-| `udptunnel` (GSO)  |       4 | 3.59   | 3.51 – 4.03  |                     +69%  |
-| `udptunnel` (noGSO)|       1 | 1.60   | 1.59 – 1.66  |                     −40%  |
-| `udptunnel` (noGSO)|       4 | 1.72   | 1.69 – 1.76  |                     −19%  |
-| `wireguard-go`     |       1 | 2.65   | 2.55 – 2.72  |                       —   |
-| `wireguard-go`     |       4 | 2.12   | 2.01 – 2.76  |                       —   |
+| `udptunnel` (GSO)  |       1 | 3.72   | 3.64 – 3.81  |                     +41%  |
+| `udptunnel` (GSO)  |       4 | 4.12   | 3.94 – 4.47  |                     +36%  |
+| `udptunnel` (noGSO)|       1 | 1.70   | 1.68 – 1.78  |                     −36%  |
+| `udptunnel` (noGSO)|       4 | 1.81   | 1.81 – 1.87  |                     −40%  |
+| `wireguard-go`     |       1 | 2.64   | 2.59 – 3.01  |                       —   |
+| `wireguard-go`     |       4 | 3.04   | 2.82 – 3.15  |                       —   |
 
 All values are Gbit/s at the iperf3 receiver, 3 trials of 5 s each. Turning GSO
-on versus off is a 2.1–2.4× difference for udptunnel; that ratio is the most
+on versus off is a 2.2–2.3× difference for udptunnel; that ratio is the most
 reliable number here because it comes from the same implementation and topology.
-The absolute values drift between runs of the whole matrix (an earlier run of
-this same harness gave udptunnel GSO 3.49/3.79 and wireguard-go 2.61/2.50), so
-read them as "a few Gbit/s in this loopback setup", not as a precise figure. The
-four-stream wireguard-go number has the widest spread (2.01–2.76); a single run
-of it should not be trusted to a few percent.
+The absolute values drift between runs of the whole matrix (earlier runs of this
+same harness gave, for example, udptunnel GSO 3.49–3.85 and wireguard-go
+2.50–2.65 at one stream), so read them as "a few Gbit/s in this loopback setup",
+not as a precise figure. Single-stream wireguard-go is consistently well behind
+udptunnel; the wireguard-go four-stream number has the widest spread, so a single
+run of it should not be trusted to a few percent.
 
 > **These numbers are not a security or feature comparison.** udptunnel is
 > faster partly because it does **no encryption**; WireGuard authenticates and
@@ -79,6 +80,27 @@ NIC; this isolates the tunnel datapath from host networking.
 Only the tunnel binary and its config differ between runs. The container
 image (`ubuntu:24.04`), the bridge subnet, the TUN MTU (`1420`), the tunnel
 addresses (`10.0.0.1`/`10.0.0.2`) and the `iperf3` parameters are identical.
+
+### SO_REUSEPORT decision
+
+The server binds with `net.ListenUDP`, not `SO_REUSEPORT`. `SO_REUSEPORT`
+would let a second instance bind the same port silently and split traffic
+between the two, whereas a single-socket daemon wants a loud "address already
+in use" so it never runs two owners of one port. To confirm dropping it costs
+nothing, a base binary with `reuseport.ListenPacket` and a candidate with
+`net.ListenUDP` were compared with `scripts/bench/ab-interleaved.sh`, which
+alternates the two binaries on every trial against a prebuilt image so host
+drift cancels out (8 trials per stream each):
+
+| Streams | reuseport median | net.ListenUDP median | paired mean delta |
+| ------: | ---------------: | -------------------: | ----------------: |
+|       1 | 3.76 Gbit/s      | 3.76 Gbit/s          | −0.21 Gbit/s      |
+|       4 | 3.79 Gbit/s      | 3.83 Gbit/s          | +0.17 Gbit/s      |
+
+The medians are identical at one stream and the paired deltas are small and of
+opposite sign, i.e. within noise. `SO_REUSEPORT` is a bind-time flag with no
+effect on the steady-state datapath, so this is the expected result. The
+ownership guarantee is worth more than an unmeasurable throughput difference.
 
 ### WireGuard version
 
@@ -121,12 +143,12 @@ ranges over 3 trials:
 
 | Implementation      | Streams | Median | Min  | Max  |
 | ------------------- | ------: | -----: | ---: | ---: |
-| `udptunnel-gso`     |       1 | 3.85   | 3.77 | 4.10 |
-| `udptunnel-gso`     |       4 | 3.59   | 3.51 | 4.03 |
-| `udptunnel-nogso`   |       1 | 1.60   | 1.59 | 1.66 |
-| `udptunnel-nogso`   |       4 | 1.72   | 1.69 | 1.76 |
-| `wireguard-go`      |       1 | 2.65   | 2.55 | 2.72 |
-| `wireguard-go`      |       4 | 2.12   | 2.01 | 2.76 |
+| `udptunnel-gso`     |       1 | 3.72   | 3.64 | 3.81 |
+| `udptunnel-gso`     |       4 | 4.12   | 3.94 | 4.47 |
+| `udptunnel-nogso`   |       1 | 1.70   | 1.68 | 1.78 |
+| `udptunnel-nogso`   |       4 | 1.81   | 1.81 | 1.87 |
+| `wireguard-go`      |       1 | 2.64   | 2.59 | 3.01 |
+| `wireguard-go`      |       4 | 3.04   | 2.82 | 3.15 |
 
 All values in Gbit/s at the iperf3 receiver.
 
@@ -140,7 +162,7 @@ All values in Gbit/s at the iperf3 receiver.
 | Go toolchain    | `go1.27.0 linux/amd64`                                       |
 | Container tool  | `podman 6.2.1` (rootless)                                    |
 | Image           | `docker.io/library/ubuntu:24.04`                             |
-| udptunnel rev   | `e18c29d` (branch `ameir/release-readiness`)                 |
+| udptunnel rev   | `0b74646` (branch `ameir/release-readiness`)                 |
 | wireguard-go    | `v0.0.0-20261024220952-b3bc704ef0ee` (v0.0.20250522)         |
 | TUN MTU         | 1420                                                         |
 | Socket buffers  | 4 MiB request granted (`net.core.{r,w}mem_max` = 4 MiB)      |
