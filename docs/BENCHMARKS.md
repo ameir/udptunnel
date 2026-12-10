@@ -294,7 +294,92 @@ Per-trial total container cores (client + server), for each run:
 |       4 |     4 | 5.13 |          2.21 |            2.35 |         3.47 |
 |       4 |     5 | 5.25 |          2.26 |            2.17 |         3.41 |
 
-### Environment and setup used for these numbers
+### Dedicated-host run (bare metal, performance governor)
+
+The same interleaved harness (5 rounds × 5 s, fresh boot per leg per trial,
+rotated start, TUN MTU 1420, CPU capture as above) was rerun on a dedicated
+bare-metal host, `ov01-iad`, with the CPU governor set to `performance` for
+the runs (restored to `schedutil` afterwards and verified). The host also
+runs a single-node k0s control plane, which was not stopped, restarted,
+reconfigured, or deployed to: the benchmarks used host-direct rootless
+Podman on their own bridge, bypassing kube-router, exactly as on the shared
+host. Rootless Podman worked including TUN device creation inside the
+containers, so no rootful fallback was needed. The topology caveats are
+unchanged: two containers on one host over a virtual bridge is still not a
+WAN measurement, wireguard-go is still userspace-vs-userspace, and
+udptunnel still does no crypto (a forwarding ceiling, not a security
+comparison).
+
+| Item | Dedicated host |
+| ---- | -------------- |
+| Host / tenancy | `ov01-iad`, bare metal (`systemd-detect-virt`: none); dedicated, with a single-node k0s v1.37.2 control plane present but bypassed (host-direct Podman bridge) |
+| OS / kernel | Ubuntu 26.04.1 LTS, `Linux 7.0.0-44-generic x86_64` (same kernel version as the shared host) |
+| CPU | Intel Xeon D-2123IT @ 2.20 GHz, 4 cores / 8 threads, 1 socket |
+| RAM / disk | 31 GiB RAM; 3.6T root disk |
+| Governor | `performance` on all 8 policies during the runs (previously `schedutil`, restored to `schedutil` afterwards and verified on all policies) |
+| Load / steal snapshots | load average 0.32 before, 1.10 just before the matrix, 2.02 after (bench decay); cumulative steal 0.00% before, during, and after |
+| Socket buffers | `net.core.{r,w}mem_max` = 16 MiB (already set; the 4 MiB requests granted); `tcp_rmem` = `4096 131072 33554432`, `tcp_wmem` = `4096 16384 4194304`, `default_qdisc` = `fq_codel` |
+| Tools | Podman 5.7.0 (rootless, apt-installed for this run), Go 1.26.8 (apt `golang-go`), iperf3 3.16 in-container |
+| Image / revisions | `udpt-bench:latest` built on the host from `ubuntu:24.04`; udptunnel tree identical to the shared-host CPU run (datapath Go unchanged), wireguard-go pinned as above |
+
+Dedicated throughput (receiver Gbit/s, medians and ranges over 5 rounds):
+
+| Implementation | Streams | Median | Min | Max |
+| -------------- | ------: | -----: | ----: | ----: |
+| `raw` | 1 | 20.92 | 20.79 | 21.21 |
+| `raw` | 4 | 70.39 | 63.92 | 71.53 |
+| `udptunnel-gso` | 1 | 4.77 | 4.68 | 4.82 |
+| `udptunnel-gso` | 4 | 4.62 | 4.54 | 4.70 |
+| `udptunnel-nogso` | 1 | 1.31 | 1.31 | 1.32 |
+| `udptunnel-nogso` | 4 | 1.31 | 1.30 | 1.33 |
+| `wireguard-go` | 1 | 4.70 | 4.69 | 4.74 |
+| `wireguard-go` | 4 | 4.40 | 4.38 | 4.41 |
+
+Paired within rounds: GSO − wireguard-go median ratio 1.01× [1.00–1.03] at
+P=1 (median delta +0.03 Gbit/s, one round wireguard-go ahead by 0.01) and
+1.05× [1.03–1.07] at P=4 (+0.24 Gbit/s); GSO/no-GSO median ratios 3.64× at
+P=1 and 3.53× at P=4. The dedicated ranges are far tighter than the shared
+host's (tunnel legs within ~1–3%), as expected without co-tenants.
+
+Dedicated CPU per run (medians [ranges], same definitions as
+[CPU per run](#cpu-per-run) above):
+
+| Implementation | Streams | iperf3 client % | iperf3 server % | Container cores (cli + srv) | % of 8-vCPU host (total) | Cores per Gbit/s |
+| -------------- | ------: | --------------: | --------------: | --------------------------: | -----------------------: | ---------------: |
+| `raw` | 1 | 100.3 [100.2–100.4] | 81.7 [81.2–83.3] | cli 1.04, srv 0.77; total 1.86 [1.80–2.08] | 23.2 [22.6–26.0] | 0.09 [0.09–0.10] |
+| `raw` | 4 | 379.6 [315.4–392.5] | 337.7 [296.5–348.1] | cli 3.82, srv 3.15; total 6.97 [6.40–7.10] | 87.1 [80.0–88.8] | 0.10 [0.10–0.10] |
+| `udptunnel-gso` | 1 | 15.4 [15.2–15.9] | 43.3 [42.9–43.4] | cli 1.05, srv 1.93; total 2.98 [2.93–3.00] | 37.2 [36.6–37.5] | 0.63 [0.61–0.64] |
+| `udptunnel-gso` | 4 | 12.9 [12.8–13.3] | 45.9 [45.5–46.2] | cli 1.11, srv 1.95; total 3.06 [3.04–3.08] | 38.2 [38.0–38.5] | 0.66 [0.65–0.68] |
+| `udptunnel-nogso` | 1 | 4.4 [4.4–4.5] | 40.7 [39.9–42.1] | cli 1.74, srv 1.61; total 3.36 [3.31–3.41] | 42.0 [41.3–42.7] | 2.57 [2.52–2.59] |
+| `udptunnel-nogso` | 4 | 4.4 [4.3–4.4] | 40.8 [39.3–42.2] | cli 1.75, srv 1.62; total 3.37 [3.34–3.42] | 42.2 [41.8–42.7] | 2.57 [2.55–2.57] |
+| `wireguard-go` | 1 | 16.6 [16.6–17.1] | 21.0 [20.6–21.1] | cli 2.62, srv 3.04; total 5.66 [5.62–5.68] | 70.8 [70.2–71.1] | 1.20 [1.20–1.21] |
+| `wireguard-go` | 4 | 15.7 [15.6–15.8] | 21.0 [20.9–21.1] | cli 2.52, srv 3.01; total 5.53 [5.23–5.60] | 69.1 [65.4–69.9] | 1.26 [1.19–1.27] |
+
+A dedicated-host profile run (`profile.sh`, 4 streams, 4.59 Gbit/s receiver)
+showed the same shape as the shared-host profile: `Syscall6` flat 68.2%
+server / 69.9% client, `memmove` 6.4% / 4.9%, `tun.tcpGRO` cumulative 14.9%
+(server) and `tun.gsoSplit` cumulative 12.8% (client), with udptunnel's own
+flat time again ~1–2% per end (`acceptInbound` 0.4% flat server-side,
+`pack` 0.4% flat client-side). The kernel/TUN-library-bound conclusion is
+unchanged on this hardware.
+
+Shared vs dedicated, honestly: GSO throughput rose modestly (3.70→4.77 at
+P=1, 4.00→4.62 at P=4) and wireguard-go rose much more (2.31→4.70, 2.65→4.40),
+so the P=1 throughput gap between them essentially closed on this host
+(paired median ratio 1.01× vs 1.65× on the shared host) while GSO still
+used roughly half wireguard-go's container cores per Gbit/s (0.63–0.66 vs
+1.20–1.26). The no-GSO leg went *down* (1.67→1.31 at both stream counts)
+despite the faster, quieter host, widening the GSO/no-GSO ratio to ~3.5–3.6×;
+and raw rose at both counts (17.55→20.92, 55.80→70.39). The exact attribution
+— per-core clock/IPC of the Xeon vs the EPYC vCPUs, the performance governor,
+crypto acceleration, and the absence of co-tenants/steal — cannot be split
+from these runs alone; the kernel version is the same on both hosts, and the
+datapath code is identical, so the differences are host/run-condition effects
+read as within-topology ratios, not code effects. Neither tunnel is
+link-bound here either (raw P=4 used ~87% of the 8 threads for the bridge
+alone; both tunnels saturate their userspace forwarders at ~4–5 Gbit/s).
+
+### Environment and setup used for the shared-host numbers above
 
 | Item            | Value                                                        |
 | --------------- | ------------------------------------------------------------ |
