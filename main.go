@@ -146,9 +146,9 @@ type TunnelConfig struct {
 	// packets, and the wire format is unchanged because the kernel splits
 	// super-packets into ordinary datagrams before they reach the network.
 	// The syscall count is what this saves, and it dominates: measured
-	// end-to-end with iperf3 through the tunnel on a 1500-byte path,
-	// disabling it roughly halves throughput (~3.2-4.2 to ~1.6-1.8 Gbit/s at
-	// both 1 and 4 streams on the setup in docs/BENCHMARKS.md).
+	// end-to-end with iperf3 through the tunnel, disabling it drops
+	// throughput roughly 3.6-fold (~4.7 to ~1.3 Gbit/s at both 1 and 4
+	// streams on the setup in docs/BENCHMARKS.md).
 	//
 	// Disable this only if you encounter compatibility issues with a kernel
 	// that does not support UDP offloads.

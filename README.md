@@ -343,7 +343,7 @@ every 30 seconds for packets it rejected.
   and coalesces up to 64 datagrams per send. On a 1500-byte path this is not a
   marginal tweak: measured through the tunnel on the reference setup in
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md), turning it off drops throughput
-  from ~3.2-4.2 Gbit/s to ~1.6-1.8 Gbit/s, about 2x slower at both 1 and 4
+  from ~4.7 Gbit/s to ~1.3 Gbit/s, about 3.6x slower at both 1 and 4
   streams, because the syscall count rather than the byte count dominates the
   datapath. OpenWrt kernels may lack UDP_SEGMENT or UDP_GRO; the daemon logs
   `UDP_GRO unavailable` and falls back to ordinary datagrams when a coalesced
@@ -473,9 +473,11 @@ allow-list. Read this before exposing it.
 
 Throughput compared with userspace WireGuard, with full methodology and the
 commands to reproduce it, is in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Short
-version: on the documented machine udptunnel forwards a single iperf3 TCP
-stream faster than `wireguard-go`, largely because it does no crypto; it is not
-a substitute for WireGuard.
+version: on the documented setup udptunnel forwards a single iperf3 TCP
+stream at similar throughput to `wireguard-go` (4.72 vs. 4.70 Gbit/s) and
+slightly higher at four streams (4.68 vs. 4.40 Gbit/s), at roughly half the
+container CPU per bit — largely because it does no crypto; it is not a
+substitute for WireGuard.
 
 ## Troubleshooting ##
 

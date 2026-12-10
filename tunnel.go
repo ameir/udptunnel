@@ -322,8 +322,8 @@ func (t *tunnel) run(ctx context.Context) {
 	}
 	// Bind one SO_REUSEPORT socket via go-reuseport, as upstream udptunnel
 	// did. This is a single socket (not the multi-socket concurrent-receiver
-	// prototype tested on a dedicated host and not adopted; see
-	// docs/BENCHMARKS.md): by owner decision the receive path stays
+	// prototype, which measured within interleaved noise on a dedicated
+	// host and was not adopted): by owner decision the receive path stays
 	// single-threaded, with at most one ownership trade-off — a second
 	// same-euid process could bind the same port silently and split traffic
 	// instead of failing with "address already in use".

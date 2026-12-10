@@ -285,7 +285,7 @@ split traffic instead of failing with "address already in use". A/B
 measurements (`scripts/bench/ab-*.sh`) showed no datapath cost either way,
 and a multi-socket concurrent-receiver prototype (N `SO_REUSEPORT` sockets)
 was measured on a dedicated host, found within interleaved noise, and not
-adopted: see `docs/BENCHMARKS.md`.
+adopted; the single go-reuseport socket above is the shipped design.
 
 ### [FIXED] `build.sh` naming and version stamping
 
