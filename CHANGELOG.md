@@ -61,5 +61,5 @@ Initial tagged release: point-to-point UDP tunnel between a client behind a
 NAT and an internet-reachable server, with a TUN device and a port-based
 protocol filter.
 
-[Unreleased]: https://github.com/dsnet/udptunnel/compare/0.0.2...HEAD
-[0.0.2]: https://github.com/dsnet/udptunnel/compare/0.0.1...0.0.2
+[Unreleased]: https://github.com/ameir/udptunnel/compare/0.0.2...HEAD
+[0.0.2]: https://github.com/ameir/udptunnel/compare/0.0.1...0.0.2

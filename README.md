@@ -38,7 +38,7 @@ This only supports Linux.
 Build with the Go toolchain directly:
 
 ```
-go install github.com/dsnet/udptunnel@latest
+go install github.com/ameir/udptunnel@latest
 ```
 
 Or build release binaries for Linux amd64, armv7, and arm64 from a checkout:
