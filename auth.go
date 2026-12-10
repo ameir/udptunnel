@@ -202,8 +202,6 @@ func newServerAuth(allowed []string, network netip.Prefix, serverIP [4]byte) (*s
 	return a, nil
 }
 
-// assign returns the address for secret, allocating the lowest free one if the
-// secret has none yet. A repeat request always returns the same address,
 // authBucket is one source address's token bucket for the auth| path. Tokens
 // refill continuously at authBurst/authRefillWindow per second, capped at
 // authBurst, so a well-behaved client (a few heartbeats a second at most) is
@@ -274,6 +272,8 @@ func (a *serverAuth) sweepLocked(now time.Time) {
 	}
 }
 
+// assign returns the address for secret, allocating the lowest free one if the
+// secret has none yet. A repeat request always returns the same address,
 // which is what keeps a client's address stable across reconnects.
 //
 // The pool is only freed when the server restarts, so every allowed secret

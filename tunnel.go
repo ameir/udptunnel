@@ -998,9 +998,9 @@ func (t *tunnel) lookupSession(raddr *net.UDPAddr) *clientSession {
 // This is reachable by any host that can send a datagram, before any session
 // exists, so it is the part of the server most exposed to abuse:
 //
-//   - A per-source token bucket (authLimiter) caps how many auth messages one
-//     address can make the server parse and answer per second, bounding both
-//     CPU/alloc cost and reflected reply volume.
+//   - A per-source token bucket (serverAuth.allow) caps how many auth
+//     messages one address can make the server parse and answer per second,
+//     bounding both CPU/alloc cost and reflected reply volume.
 //   - A request for an unknown secret is dropped silently rather than answered
 //     with deny|. A reply of any kind would confirm to a spoofer whether a
 //     guessed secret is in the allow-list, and would be a reflector; silence

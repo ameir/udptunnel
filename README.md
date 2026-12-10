@@ -28,7 +28,7 @@ This only supports Linux.
 * **`iproute2`** (`ip`) on `$PATH`. The daemon runs `ip link`, `ip addr`, and
   `ip route` to configure the interface and the server route. It is not part of
   the daemon; install the `iproute2` package.
-* **A Go toolchain (1.26 or newer)** only if you build from source. Released
+* **A Go toolchain (1.25 or newer)** only if you build from source. Released
   binaries are static and need no Go at runtime.
 * **`iperf3`** (optional) only if you want to measure throughput; see
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -40,6 +40,11 @@ Build with the Go toolchain directly:
 ```
 go install github.com/ameir/udptunnel@latest
 ```
+
+That command only works once a new semver tag is cut on a tree declaring
+`module github.com/ameir/udptunnel`: the existing `0.0.1`/`0.0.2` tags point
+at the old `github.com/dsnet/udptunnel` module. Until then, build from a
+clone instead, as below.
 
 Or build release binaries for Linux amd64, armv7, and arm64 from a checkout:
 

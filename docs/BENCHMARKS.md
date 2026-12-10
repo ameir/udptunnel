@@ -296,8 +296,9 @@ change, as expected since neither lies on the forwarding path.
 * The relative cost of two userspace datapaths on identical hardware.
 * That udptunnel's GSO/GRO batching materially changes its throughput (the
   on/off ratio is the robust part of this data).
-* That neither is bottlenecked by crypto at these rates when crypto is absent
-  (udptunnel) or done once per packet in userspace (WireGuard).
+* That neither tunnel is link-bound at these rates: both are bound by
+  userspace forwarding work per packet — syscalls and copies for udptunnel,
+  plus per-packet crypto for WireGuard.
 
 **Does not tell you:**
 
