@@ -28,6 +28,7 @@ set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$(mktemp -d)}
+mkdir -p "$WORK"
 TRIALS=${TRIALS:-3}
 DURATION=${DURATION:-5}
 NET=${NET:-udptun-bench}
@@ -48,14 +49,19 @@ trap cleanup EXIT
 log() { echo "==> $*" >&2; }
 
 log "building udptunnel"
-( cd "$REPO" && CGO_ENABLED=0 go build -o "$WORK/udptunnel" . )
+if [ -n "${UDPTUNNEL_BIN:-}" ]; then
+  log "using prebuilt udptunnel: $UDPTUNNEL_BIN"
+  cp "$UDPTUNNEL_BIN" "$WORK/udptunnel"
+else
+  ( cd "$REPO" && CGO_ENABLED=0 go build -o "$WORK/udptunnel" . )
+fi
 
 log "building wireguard-go $WG_VERSION"
 mkdir -p "$WORK/wg"
 cat >"$WORK/wg/go.mod" <<EOF
 module wgbuild
 
-go 1.26.0
+go 1.25.0
 
 require golang.zx2c4.com/wireguard $WG_VERSION
 EOF
