@@ -11,3 +11,7 @@ dist/
 # Editor and OS noise.
 *.swp
 .DS_Store
+
+# Python bytecode from the benchmark helper.
+__pycache__/
+*.pyc
