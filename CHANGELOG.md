@@ -6,9 +6,9 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-Release-readiness pass on top of `0.0.2`: documentation, tests, and a
-reproducible benchmark against userspace WireGuard. No wire-format or
-configuration changes.
+Release-readiness pass on top of `0.0.2`: documentation, tests, a
+reproducible benchmark against userspace WireGuard, and the user-visible
+changes listed below, including a breaking configuration rename.
 
 ### Added
 
@@ -21,15 +21,37 @@ configuration changes.
 * `CONTRIBUTING.md`, `SECURITY.md`, and this `CHANGELOG.md`.
 * Datapath tests that drive `forwardOutbound`/`forwardInbound` through an
   in-memory TUN device, and config tests for `planConfig`.
+* `-version` flag: `udptunnel -version` prints the version and git revision.
 
 ### Changed
 
+* Configuration field `NetworkAddress` renamed to `Server`. Existing config
+  files must be updated to the new key; the old key is ignored.
+* Go module path changed from `github.com/dsnet/udptunnel` to
+  `github.com/ameir/udptunnel`, so documented `go install` commands pull
+  this fork.
+* The server route pin is now resolved with `ip route get <server>`, which
+  follows the full routing rule set, instead of reading only the main
+  table's default route.
+* The unauthenticated `auth|` control path now rate-limits each source
+  address with a token bucket, and requests with an unknown secret are
+  dropped silently instead of answered with `deny|`.
+* The server socket now binds with `net.ListenUDP` instead of
+  `SO_REUSEPORT`, so a second instance on the same port fails at startup
+  instead of silently sharing traffic.
+* `build.sh` now uses the fixed `udptunnel-<arch>` release asset names
+  regardless of the checkout directory name, and stamps `main.version`
+  from the exact git tag, `$VERSION`, or `devel`.
 * Configuration validation moved out of `loadConfig` into a testable
   `planConfig`, so startup errors are exercised by unit tests.
 * `.gitignore` now covers `dist/`, local binaries, and test/profile artifacts.
 
 ### Fixed
 
+* A negative `MTU` is now rejected at startup instead of silently falling
+  back to the default.
+* The client no longer deletes a pre-existing server host route on exit; it
+  only removes the route pin it created itself.
 * A server no longer rejects startup over an out-of-range `HeartbeatInterval`,
   which only applies to the client.
 * A race between client (re)registration, a same-address takeover, and stale
@@ -52,7 +74,6 @@ configuration changes.
 
 ### Changed
 
-* `NetworkAddress` renamed to `Server`.
 * Stale client sessions are expired and their routes and bindings released.
 
 ## [0.0.1]
