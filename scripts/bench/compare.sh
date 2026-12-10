@@ -187,10 +187,14 @@ exec sleep infinity'
 wait_raw() {
   log "waiting for raw bridge reachability"
   for _ in $(seq 1 180); do
-    # Require iperf3/ip too, not just ping: the containers install packages
-    # on boot, and ping can succeed (if present in the base image) while
-    # apt is still running, which would race the first iperf3 trial.
+    # Require iperf3/ip on BOTH ends, not just ping: the containers install
+    # packages on boot, and ping can succeed (if present in the base image,
+    # and the bridge is up before either apt finishes) while apt is still
+    # running on one or both ends, which would race the first iperf3 trial
+    # (observed as exit 127 starting the server/client). Unlike the tunnel
+    # legs, the raw leg has no post-apt exec gate to synchronize on.
     if podman exec bench-cli sh -c 'command -v iperf3 >/dev/null && command -v ip >/dev/null' 2>/dev/null &&
+       podman exec bench-srv sh -c 'command -v iperf3 >/dev/null && command -v ip >/dev/null' 2>/dev/null &&
        podman exec bench-cli ping -c1 -W1 "$SRV_IP" >/dev/null 2>&1; then
       return 0
     fi
