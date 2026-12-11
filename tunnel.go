@@ -834,7 +834,7 @@ func (t *tunnel) localAddr() string {
 // the source address is the only thing that separates the server from everyone
 // else on the internet.
 //
-// This runs once per inbound datagram using the allocation-free udpAddrEqual
+// This runs once per inbound packet using the allocation-free udpAddrEqual
 // helper rather than net.IP.Equal, which allocates for the 16-byte form of an
 // IPv4 address.
 func (t *tunnel) fromServer(raddr *net.UDPAddr) bool {

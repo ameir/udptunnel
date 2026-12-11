@@ -99,10 +99,11 @@ type TunnelConfig struct {
 	TunnelNetwork string `json:",omitempty"`
 
 	// AllowedClients lists the secrets a client may present in server mode.
-	// Each entry is an opaque string; a client is admitted when the secret it
-	// sends matches one entry exactly. Entries must be unique and must not
-	// contain '|'. Each secret is assigned one address from TunnelNetwork and
-	// that address is kept for as long as this process runs.
+	// Each entry must be in "user:pass" form (see validateSecret); a client is
+	// admitted when the secret it sends matches one entry exactly. Entries must
+	// be unique, and neither half may contain spaces or '|'. Each secret is
+	// assigned one address from TunnelNetwork and that address is kept for as
+	// long as this process runs.
 	//
 	// This field is required in server mode and ignored in client mode.
 	AllowedClients []string `json:",omitempty"`
@@ -113,9 +114,10 @@ type TunnelConfig struct {
 	Secret string `json:",omitempty"`
 
 	// NoServerRoute disables the client's startup route to the server. By
-	// default the client pins the server's public address to the current
-	// default route, so that later routing all traffic into the tunnel does not
-	// route the outer UDP packets back into the tunnel and loop it.
+	// default the client pins the server's public address to the path the
+	// kernel currently uses for it ("ip route get"), so that later routing all
+	// traffic into the tunnel does not route the outer UDP packets back into
+	// the tunnel and loop it.
 	//
 	// This field only applies to the client and defaults to false.
 	NoServerRoute bool `json:",omitempty"`

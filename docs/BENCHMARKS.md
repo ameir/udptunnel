@@ -28,8 +28,9 @@ both stream counts using ~3.0 cores (~0.65 cores per Gbit/s). WireGuard-go
 reaches similar throughput at one stream and slightly less at four, at about
 twice the CPU per bit (~1.2 cores/Gbit/s) — it also encrypts and
 authenticates every packet, which udptunnel does not do. Turning GSO/GRO off
-drops udptunnel to ~1.3 Gbit/s at ~2.6 cores/Gbit/s: batching roughly
-quadruples throughput and quarters the CPU cost per bit. The raw bridge
+drops udptunnel to ~1.3 Gbit/s at ~2.6 cores/Gbit/s: batching raises
+throughput about 3.6x and cuts the CPU cost per bit roughly fourfold. The raw
+bridge
 ceiling (no tunnel) is far above both tunnels, so neither is link-bound;
 both are bound by userspace forwarding work.
 
@@ -47,7 +48,7 @@ WireGuard-go used 8940 — at 8960 its extra 32-byte header puts outer
 datagrams at 9020 bytes over a 9000 bridge, which was verified to deliver
 0 bytes to the receiver, so 8940 is its exact no-fragmentation maximum here.
 
-| Streams | Implementation | MTU 1420 median | Jumbo median | Paired ratio (jumbo/1420) | Cores/Gbit/s 1420 → jumbo |
+| Streams | Implementation | MTU 1420 median | Jumbo median | Paired ratio (jumbo/1420, median of per-trial ratios) | Cores/Gbit/s 1420 → jumbo |
 | ------: | -------------- | --------------: | -----------: | ------------------------: | ------------------------: |
 | 1 | udptunnel (GSO/GRO) | 4.72 | 8.91 | 1.88× (1.87–1.94) | 0.63 → 0.34 |
 | 4 | udptunnel (GSO/GRO) | 4.58 | 8.30 | 1.82× (1.74–1.85) | 0.67 → 0.35 |
@@ -83,10 +84,12 @@ counters moving).
   its own TUN device, UDP over a virtual bridge that never touches a
   physical NIC. Governor was `performance` during the runs (restored to
   `schedutil` afterwards); no CPU pinning, no container CPU limits.
-- **Runs:** `compare.sh` in interleaved mode — every leg booted fresh per
-  trial, starting leg rotated by trial/stream count, 5 trials of 5 s per
-  configuration, iperf3 TCP at P=1 and P=4 through the tunnel (receiver
-  rate), TUN MTU 1420 (raw leg ethernet MTU also 1420). Image
+- **Runs:** `compare.sh` in interleaved mode (`INTERLEAVE=1`) — every leg
+  booted fresh per trial, starting leg rotated by trial/stream count, 5 trials
+  of 5 s per configuration, iperf3 TCP at P=1 and P=4 through the tunnel
+  (receiver rate), TUN MTU 1420 (raw leg ethernet MTU also 1420). Per-trial
+  container CPU is captured from each endpoint's cgroup `cpu.stat` around the
+  trial. Image
   `udpt-bench:latest` (from `ubuntu:24.04`, iperf3 3.16 in-container);
   Podman 5.7.0, Go 1.26.8 building both binaries with `CGO_ENABLED=0`;
   wireguard-go pinned at `v0.0.0-20261024220952-b3bc704ef0ee`
@@ -142,6 +145,9 @@ deliberate 16 B/1-alloc exception).
 ```sh
 # Interleaved headline run (fresh boot per leg per trial, rotated start,
 # CPU capture): 5 trials, 5 s each, streams=1 and 4, raw baseline included.
+# The udpt-bench:latest image (ubuntu + iproute2/iperf3) is built on demand by
+# profile.sh below; omit IMAGE to use plain ubuntu:24.04 and install packages
+# in-container on every boot instead.
 INTERLEAVE=1 TRIALS=5 DURATION=5 IMAGE=udpt-bench:latest scripts/bench/compare.sh
 
 # CPU profile under saturating load (pprof -top for both ends).

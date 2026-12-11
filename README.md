@@ -46,15 +46,16 @@ That command only works once a new semver tag is cut on a tree declaring
 at the old `github.com/dsnet/udptunnel` module. Until then, build from a
 clone instead, as below.
 
-Or build release binaries for Linux amd64, armv7, and arm64 from a checkout:
+Or build release binaries for Linux amd64, armv7hf (hard-float), and arm64
+from a checkout:
 
 ```
 ./build.sh
 ```
 
-The build script writes static binaries to `dist/` and creates
-`dist/sha256sum.txt`. For a local development build that is not installed to
-`$GOPATH/bin`:
+The build script writes static binaries to `dist/` as `udptunnel-amd64`,
+`udptunnel-armv7hf`, and `udptunnel-arm64`, and creates `dist/sha256sum.txt`.
+For a local development build that is not installed to `$GOPATH/bin`:
 
 ```
 go build -o udptunnel .
@@ -140,6 +141,10 @@ Start the daemon on both the client and server (assuming `$GOPATH/bin` is in you
 root@server.example.com $ udptunnel /path/to/config.json
 root@client.example.com $ udptunnel /path/to/config.json
 ```
+
+Run without arguments to print usage, and `udptunnel -version` to print the
+version and git revision embedded at build time (`unknown` when built without
+that metadata). The same identity appears in the `loaded config` startup log.
 
 Try accessing the other endpoint (example is for client to server):
 
@@ -249,10 +254,11 @@ field names are ignored rather than rejected, so check the daemon's
   colon is what the server logs when that client connects.
 * `Secret`: What this client presents to authenticate, in `user:pass` form.
   Required in client mode, ignored in server mode.
-* `NoServerRoute`: Optional client boolean. The client pins the server's public
-  address to the path it currently uses (`ip route get`), so that replacing the
-  default route with the tunnel does not loop the outer UDP packets back into
-  it. Set this to `true` to skip that and manage the host route yourself.
+* `NoServerRoute`: Optional client boolean, default `false`. The client pins
+  the server's public address to the path it currently uses (`ip route get`),
+  so that replacing the default route with the tunnel does not loop the outer
+  UDP packets back into it. Set this to `true` to skip that and manage the host
+  route yourself.
 * `Server`: Required UDP address. Use `":PORT"` for server mode and
   `"HOST:PORT"` for client mode.
 * `HeartbeatInterval`: Optional client heartbeat interval in seconds. The
@@ -270,10 +276,11 @@ field names are ignored rather than rejected, so check the daemon's
   `docs/BENCHMARKS.md`. Keep the `1420` default on 1500-MTU, WAN, and
   consumer-router paths, where jumbo packets are likely unsupported and
   would fragment or be dropped.
-* `EnableGsoGro`: Optional boolean, enabled by default. Set it to `false`
-  only if you need to disable GSO/GRO offload on the **outer UDP socket**
-  for kernel or environment compatibility. The TUN device's own offload
-  path is always enabled.
+* `EnableGsoGro`: Optional boolean, enabled by default (omitting it enables
+  it; only an explicit `false` disables it). Set it to `false` only if you
+  need to disable GSO/GRO offload on the **outer UDP socket** for kernel or
+  environment compatibility. The TUN device's own offload path is always
+  enabled.
 * `CPUProfile`, `CPUProfileSeconds`: Optional diagnostics. `CPUProfile` is a
   path to write a pprof CPU profile to. `CPUProfileSeconds` only takes effect
   together with `CPUProfile`: when positive, it stops the profile
@@ -352,8 +359,9 @@ every 30 seconds for packets it rejected.
   from ~4.7 Gbit/s to ~1.3 Gbit/s, about 3.6x slower at both 1 and 4
   streams, because the syscall count rather than the byte count dominates the
   datapath. OpenWrt kernels may lack UDP_SEGMENT or UDP_GRO; the daemon logs
-  `UDP_GRO unavailable` and falls back to ordinary datagrams when a coalesced
-  send is rejected, so an unsupported kernel degrades safely. Only set
+  `UDP_GRO unavailable` if receive offload cannot be enabled, and falls back to
+  ordinary datagrams when a coalesced send is rejected, so an unsupported
+  kernel degrades safely. Only set
   `EnableGsoGro` to `false` if you hit a kernel or middlebox that rejects the offloads
   while the automatic fallback is not working. Keep the default 1420-byte MTU:
   1472 is the largest value that fits a 1500-byte path, and the gain from it is
@@ -463,9 +471,15 @@ allow-list. Read this before exposing it.
   trivially writing into your tunnel device; they do not stop an observer or an
   on-path attacker, who can replay or rewrite them. The `user:pass` form exists
   so the server can log a client name without logging the password.
-* **The packet-magic / challenge logic only deters spoofing and blind
-  off-path injection.** It does not stop a man-in-the-middle. See `ISSUES.md`
-  for the precise guarantees and their limits.
+* **The challenge logic only deters spoofing and blind off-path injection.**
+  The server proves the client's source address by requiring a stateless
+  HMAC-SHA256 token (bound to the secret and source address, valid for 15
+  seconds) before registering or evicting a session, unless that address
+  already holds the session. Auth messages are rate-limited per source address
+  with a token bucket, and a request for an unknown secret is dropped
+  silently, so the server neither confirms allow-list membership nor acts as
+  a reflector. It does not stop a man-in-the-middle. See `ISSUES.md` for the
+  precise guarantees and their limits.
 * **The server can route between its clients.** A client can reach another
   client's assigned address. The protocol filter only drops IPv6, non-TCP/UDP/
   ICMP datagrams, and truncated packets; it is not a firewall between clients.
@@ -482,8 +496,8 @@ commands to reproduce it, is in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Short
 version: on the documented setup udptunnel forwards a single iperf3 TCP
 stream at similar throughput to `wireguard-go` (4.72 vs. 4.70 Gbit/s) and
 slightly higher at four streams (4.68 vs. 4.40 Gbit/s), at roughly half the
-container CPU per bit — largely because it does no crypto; it is not a
-substitute for WireGuard.
+container CPU per bit (0.63-0.66 vs. 1.20-1.26 cores/Gbit/s) — largely
+because it does no crypto; it is not a substitute for WireGuard.
 
 ## Troubleshooting ##
 
@@ -501,8 +515,24 @@ substitute for WireGuard.
   expires a client after 90 seconds, so longer heartbeats are refused. Lower
   the value.
 * **`MTU ... is larger than ...`** — the MTU exceeds 65507, the largest IP
-  packet that fits in one UDP datagram. Use the default 1420 unless you have a
-  reason not to.
+  packet that fits in one UDP datagram. A negative `MTU` is refused too. Use
+  the default 1420 unless you have a reason not to; a value above 1472 starts
+  with a fragmentation warning instead.
+* **`ip route get` fails or the client logs `warning: could not pin server
+  route`** — the client could not install the `/32` host route to the server.
+  Check that `ip` is present and that you have `CAP_NET_ADMIN`; the tunnel
+  still starts, but replacing the default route with it would then loop the
+  outer UDP packets. See [Routing](#routing).
+* **`UDP_GRO unavailable`** — receiving coalesced datagrams could not be
+  enabled (an old kernel or one without UDP_GRO). GSO/GRO degrades to ordinary
+  datagrams, so this is informational unless you also see rejected sends.
+* **Two daemons on one port** — the UDP socket uses `SO_REUSEPORT`, so a
+  second instance running as the same user can bind the same port silently
+  and split traffic instead of failing with "address already in use". Check
+  with `ss -ulpn` that only one process listens on the port.
+* **`udptunnel -version` prints `unknown`** — the binary carries no version
+  or git revision. `build.sh` stamps both; a plain `go build` fills them from
+  module/VCS metadata when it is available.
 * **Traffic works one way but not the other** — check that each side's
   `AllowedClients`/`Secret` match, that the server's UDP port is reachable, and
   that no host firewall drops the UDP underlay. `ping 10.0.0.1` from the client

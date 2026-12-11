@@ -25,7 +25,8 @@ import (
 //	server -> client: "challenge|<nonce>|<token>"
 //	client -> server: "auth|<secret>|<nonce>|<token>"
 //	server -> client: "assign|<nonce>|<address>/<prefix>"
-//	server -> client: "deny|<nonce>|<reason>"
+//	server -> client: "deny|<nonce>|<reason>"   (legacy: understood by the client,
+//	                                             never sent by this server)
 //
 // The address is deliberately absent from the client message. The server owns
 // the address pool, so it is the only party that decides an address, and it
