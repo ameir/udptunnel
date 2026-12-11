@@ -34,6 +34,13 @@ bridge
 ceiling (no tunnel) is far above both tunnels, so neither is link-bound;
 both are bound by userspace forwarding work.
 
+The table above is a dedicated-host comparison for methodology
+comparability. On consumer routers (such as GL.iNet travel routers and
+DD-WRT/OpenWrt routers) absolute rates will be lower — weaker CPUs and
+1500-byte-MTU paths — but the lightweight design (batching, zero
+steady-state allocations, and no crypto) is intended for that class of
+hardware. No router throughput was measured for this table.
+
 ### Optional jumbo-frame experiment (lab/LAN only, not the default)
 
 On the same dedicated host, an interleaved paired A/B compared TUN MTU 1420

@@ -17,17 +17,30 @@ rules as a secondary measure to restrict malicious traffic.
 
 This only supports Linux.
 
+udptunnel is designed to be lightweight and suitable for consumer-grade
+routers — for example GL.iNet travel routers and DD-WRT/OpenWrt routers — as
+well as ordinary Linux hosts. It ships as a single static binary, forwards
+TUN traffic over UDP only with no encryption overhead, makes no steady-state
+allocations on the datapath, and on the dedicated-host comparison in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) uses roughly half the CPU per bit
+of userspace WireGuard. That host comparison is a measure of relative
+efficiency, not a throughput expectation for a router; absolute rates there
+depend on the router's CPU and its 1500-byte path.
+
 ## Prerequisites ##
 
 * **Linux** on both endpoints, with the `tun` kernel module or a built-in
   `/dev/net/tun` device. The daemon creates a TUN interface and configures it,
-  so check `ls /dev/net/tun` first.
+  so check `ls /dev/net/tun` first. On a router, ensure the `tun` module and
+  `/dev/net/tun` are available in its firmware — GL.iNet, OpenWrt, and DD-WRT
+  variants differ, so do not assume every stock image ships them.
 * **Root or `CAP_NET_ADMIN`.** Creating a TUN device and adding addresses and
   routes needs it. The daemon does not drop privileges after setup (see
   [Security model and limitations](#security-model-and-limitations)).
 * **`iproute2`** (`ip`) on `$PATH`. The daemon runs `ip link`, `ip addr`, and
   `ip route` to configure the interface and the server route. It is not part of
-  the daemon; install the `iproute2` package.
+  the daemon; install the `iproute2` package. On a router, ensure `ip` is
+  available in the firmware (or installable); variants differ.
 * **A Go toolchain (1.25 or newer)** only if you build from source. Released
   binaries are static and need no Go at runtime.
 * **`iperf3`** (optional) only if you want to measure throughput; see

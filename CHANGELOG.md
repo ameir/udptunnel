@@ -14,6 +14,9 @@ changes listed below, including a breaking configuration rename.
 
 * `docs/BENCHMARKS.md`: measured throughput comparison with `wireguard-go`
   (userspace), with methodology, environment, caveats, and reproduce commands.
+* README and `docs/BENCHMARKS.md` note the intended consumer-router use
+  (GL.iNet, DD-WRT/OpenWrt): lightweight design intent only, with no router
+  benchmark numbers.
 * `scripts/bench/compare.sh` (sequential and `INTERLEAVE=1` modes, per-trial
   CPU capture), `scripts/bench/profile.sh`, the `ab-*.sh` A/B harnesses, and
   `scripts/bench/wguapi.py`: the harnesses behind those numbers.
