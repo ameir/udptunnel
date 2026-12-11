@@ -71,6 +71,66 @@ func TestAcceptInboundClientRejectsOtherSources(t *testing.T) {
 	}
 }
 
+// TestAcceptInboundResolved covers the resolved-session fast path used by
+// forwardInbound for server-mode IPv4 GRO datagrams: the session and its
+// assigned address are resolved once per datagram and passed in, while
+// drop counters still apply per packet.
+func TestAcceptInboundResolved(t *testing.T) {
+	tun := newTestServerTunnel(t, aliceSecret)
+	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
+	tun.registerAuthenticatedClient(aliceSecret, "10.0.0.2", addr)
+	session := tun.lookupSession(addr)
+	if session == nil {
+		t.Fatal("registered client has no session")
+	}
+	assigned := session.assigned.Load()
+	pf := newProtocolFilter()
+	good := ipv4UDP([4]byte{10, 0, 0, 2}, [4]byte{10, 0, 0, 1})
+
+	// (a) Valid packet with resolved session and matching assigned source
+	// is accepted.
+	if !tun.acceptInboundResolved(good, addr, pf, session, assigned, true) {
+		t.Fatal("resolved-session packet with matching source was dropped")
+	}
+	// The protocol filter still applies on the resolved path: same source
+	// but a non-TCP/UDP/ICMP protocol is dropped by Filter, without
+	// touching the session drop counters.
+	gre := append([]byte(nil), good...)
+	gre[9] = 47 // GRE, not TCP/UDP/ICMP
+	if tun.acceptInboundResolved(gre, addr, pf, session, assigned, true) {
+		t.Fatal("resolved-session packet with filtered protocol was accepted")
+	}
+	if got := tun.drops.unregistered.Load(); got != 0 {
+		t.Fatalf("unregistered counter = %d, want 0", got)
+	}
+	if got := tun.drops.badSource.Load(); got != 0 {
+		t.Fatalf("badSource counter = %d, want 0", got)
+	}
+
+	// (b) Nil resolved session (source not registered for this datagram)
+	// rejects every packet and counts each one as unregistered.
+	for i := 0; i < 3; i++ {
+		if tun.acceptInboundResolved(good, addr, pf, nil, 0, true) {
+			t.Fatal("packet with nil resolved session was accepted")
+		}
+	}
+	if got := tun.drops.unregistered.Load(); got != 3 {
+		t.Fatalf("unregistered counter = %d, want 3", got)
+	}
+
+	// (c) Resolved session whose assigned address does not match the
+	// packet's inner source is rejected per packet as badSource.
+	bad := ipv4UDP([4]byte{10, 0, 0, 3}, [4]byte{10, 0, 0, 1})
+	for i := 0; i < 2; i++ {
+		if tun.acceptInboundResolved(bad, addr, pf, session, assigned, true) {
+			t.Fatal("packet with mismatched assigned source was accepted")
+		}
+	}
+	if got := tun.drops.badSource.Load(); got != 2 {
+		t.Fatalf("badSource counter = %d, want 2", got)
+	}
+}
+
 func TestEvictSessionRespectsOwnership(t *testing.T) {
 	tun := newTestServerTunnel(t, aliceSecret, bobSecret)
 	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 10000}
