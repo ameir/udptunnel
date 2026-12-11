@@ -33,6 +33,8 @@ Things that are in scope:
 
 * a way to write into or read from a tunnel device without authenticating;
 * a spoofed-source or off-path injection that bypasses the challenge logic;
+* a way to learn allow-list membership, exhaust resources, or use the server
+  as a reflector through the unauthenticated `auth|` path;
 * a crash or resource exhaustion reachable from the network;
 * address-pool or session bookkeeping bugs that let one client act as another.
 

@@ -94,7 +94,7 @@ that does not include the password.
 
 The control goroutine tracks the applied `current` prefix and checks
 `assignmentChanged(assigned, current, prefix)` (`tunnel.go`,
-`tunnel.go`). When a restarted server assigns a
+`tunnel_config_test.go`). When a restarted server assigns a
 different address, the client applies the new prefix, removes the superseded
 address with `removeTunnelAddress` (`tunnel.go`), and updates
 `localAddr` (`README.md`, `tunnel_config_test.go`).
@@ -141,11 +141,11 @@ preventing both `time.Duration` overflow and `>= 90s` server eviction
 
 ### 12. [FIXED] `MTU` has no upper bound
 
-`loadConfig` rejects `MTU > maxTunnelMTU` (`65507`, `udp_gso.go`,
-`tunnel.go`) and warns above `maxFragmentationFreeMTU` (`1472`)
-(`main.go`), while `tunnel.run` clamps programmatic callers to
-`maxTunnelMTU` (`tunnel.go`, `tunnel_session_test.go`,
-`README.md`).
+`planConfig` (`main.go`) rejects a negative `MTU` and `MTU > maxTunnelMTU`
+(`65507`, `udp_gso.go`, `tunnel.go`); `loadConfig` warns above
+`maxFragmentationFreeMTU` (`1472`) (`main.go`), while `tunnel.run` clamps
+programmatic callers to `maxTunnelMTU` (`tunnel.go`,
+`tunnel_session_test.go`, `README.md`).
 
 ### 13. [FIXED] `TunnelNetwork` bounds are not validated
 
@@ -236,6 +236,17 @@ the outer UDP socket rather than the TUN device.
 - `reportDrops` uses the `reportDrop` method instead of allocating a per-tick
   closure (`tunnel.go`).
 
+### 23. [FIXED] Server inbound path did a session lookup per segment
+
+`forwardInbound` now resolves the authenticated session and its assigned
+address once per received GRO datagram and reuses them for every segment
+through `acceptInboundResolved` (`tunnel.go`), instead of a map lookup per
+segment; control, non-IPv4, and client-mode traffic keep the per-packet path.
+The one-datagram staleness bound is stated in code, and
+`TestAcceptInboundResolved` covers the resolved path
+(`tunnel_session_test.go`). A dedicated-host interleaved A/B measured about
+3-4% higher throughput at slightly lower container cores per Gbit/s.
+
 ## Release-readiness pass (baseline review follow-up)
 
 Items raised by an independent read-only review of `36352cd`, and how they were
@@ -245,7 +256,9 @@ disposed of in this pass. See the commit log for the exact diffs.
 
 `go.mod`, `README.md`, and `CHANGELOG.md` now use the fork's own module path,
 `github.com/ameir/udptunnel`, matching the `origin` remote. `go install
-github.com/ameir/udptunnel@latest` installs this code, not upstream dsnet.
+github.com/ameir/udptunnel@latest` installs this code, not upstream dsnet
+once a semver tag is cut on this tree: the existing `0.0.1`/`0.0.2` tags point
+at the old module, so until then build from a clone (see `README.md`).
 
 ### [FIXED] Go package-doc example configs were invalid
 

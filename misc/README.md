@@ -33,5 +33,10 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 ```
 
-Put the config at `/etc/udptunnel/config.json`, owned by root, mode `0600`
-because it contains secrets.
+`build.sh` writes architecture-named binaries (`dist/udptunnel-amd64`,
+`dist/udptunnel-armv7hf`, `dist/udptunnel-arm64`); install the one for your
+host as the `udptunnel` binary the unit or init script runs. The config is the
+same JSON described in the main README (`Server`, `TunnelAddress`,
+`TunnelNetwork`, `AllowedClients`, `Secret`, ...); put it at
+`/etc/udptunnel/config.json`, owned by root, mode `0600` because it contains
+secrets.

@@ -14,6 +14,23 @@ go vet ./...          # must report nothing
 go test -race ./...   # must pass
 ```
 
+The Go toolchain floor is `go 1.25` (see `go.mod`). If you touch a parser that
+handles network input, also smoke the matching fuzz target:
+
+```sh
+go test -run '^$' -fuzz FuzzParseAuthMessage -fuzztime 30s ./...
+```
+
+(CI runs 30 s each of `FuzzParseAuthMessage`, `FuzzParseAssignMessage`,
+`FuzzParseRouteGet`, and `FuzzIPPacketAccessors`.)
+
+If you touch `build.sh` or release packaging, check its output:
+
+```sh
+./build.sh
+./dist/udptunnel-amd64 -version
+```
+
 If you touch the datapath or UDP batching, also run the benchmarks once to make
 sure you have not regressed the hot path:
 

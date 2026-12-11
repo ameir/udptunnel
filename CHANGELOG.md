@@ -14,13 +14,19 @@ changes listed below, including a breaking configuration rename.
 
 * `docs/BENCHMARKS.md`: measured throughput comparison with `wireguard-go`
   (userspace), with methodology, environment, caveats, and reproduce commands.
-* `scripts/bench/compare.sh` and `scripts/bench/wguapi.py`: the harness that
-  produces those numbers in two rootless containers on one host.
+* `scripts/bench/compare.sh` (sequential and `INTERLEAVE=1` modes, per-trial
+  CPU capture), `scripts/bench/profile.sh`, the `ab-*.sh` A/B harnesses, and
+  `scripts/bench/wguapi.py`: the harnesses behind those numbers.
 * README sections for prerequisites, security model and limitations,
   troubleshooting, contributing, benchmarks, and license.
-* `CONTRIBUTING.md`, `SECURITY.md`, and this `CHANGELOG.md`.
+* `CONTRIBUTING.md`, `SECURITY.md`, this `CHANGELOG.md`, `misc/README.md`
+  (SysV init script and a minimal systemd unit), and a GitHub Actions CI
+  workflow (gofmt, vet, race tests, fuzz smoke, release-asset build, and
+  cross-compile).
 * Datapath tests that drive `forwardOutbound`/`forwardInbound` through an
-  in-memory TUN device, and config tests for `planConfig`.
+  in-memory TUN device, config tests for `planConfig`, route/address helper
+  tests against a fake `ip` executable, and fuzz targets for every
+  internet-facing parser.
 * `-version` flag: `udptunnel -version` prints the version and git revision.
 
 ### Changed
@@ -33,7 +39,9 @@ changes listed below, including a breaking configuration rename.
   with no compatibility alias.
 * Go module path changed from `github.com/dsnet/udptunnel` to
   `github.com/ameir/udptunnel`, so documented `go install` commands pull
-  this fork.
+  this fork. The `go` directive was lowered from `1.26.0` to `1.25.0`, the
+  floor imposed by the pinned `golang.org/x/net` and `golang.org/x/sys`
+  versions.
 * The server route pin is now resolved with `ip route get <server>`, which
   follows the full routing rule set, instead of reading only the main
   table's default route.
@@ -48,18 +56,31 @@ changes listed below, including a breaking configuration rename.
   concurrent-receiver prototype was measured on a dedicated host, found
   within noise, and not adopted.)
 * `build.sh` now uses the fixed `udptunnel-<arch>` release asset names
-  regardless of the checkout directory name, and stamps `main.version`
-  from the exact git tag, `$VERSION`, or `devel`.
+  (`udptunnel-amd64`, `udptunnel-armv7hf`, `udptunnel-arm64`) regardless of
+  the checkout directory name, and stamps `main.version` from the exact git
+  tag, `$VERSION`, or `devel`.
 * Configuration validation moved out of `loadConfig` into a testable
   `planConfig`, so startup errors are exercised by unit tests.
+* The server's inbound datapath resolves the authenticated session once per
+  received GRO datagram instead of once per packet, and the protocol filter
+  was restructured so the compiler inlines it again at the hot call sites. A
+  dedicated-host interleaved A/B measured about 3-4% higher throughput
+  (median paired ratio 1.044 at one stream, 1.032 at four) at slightly lower
+  container CPU per bit. No configuration or wire-format change.
 * `.gitignore` now covers `dist/`, local binaries, and test/profile artifacts.
 
 ### Fixed
 
 * A negative `MTU` is now rejected at startup instead of silently falling
   back to the default.
-* The client no longer deletes a pre-existing server host route on exit; it
+* The startup binary SHA-256 in the `loaded config` log is computed from
+  `os.Executable` (so it also works when the daemon is started by a bare name
+  from `$PATH`) and streamed rather than read whole.
+* A client no longer deletes a pre-existing server host route on exit; it
   only removes the route pin it created itself.
+* The client's `TunnelAddress`, which only applies in server mode, is now
+  ignored with a warning instead of being validated in client mode; the
+  server owns the address pool.
 * A server no longer rejects startup over an out-of-range `HeartbeatInterval`,
   which only applies to the client.
 * A race between client (re)registration, a same-address takeover, and stale
