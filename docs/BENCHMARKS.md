@@ -93,9 +93,10 @@ counters moving).
   (v0.0.20250522), userspace only (no kernel WireGuard). Socket buffers:
   4 MiB requests granted (host maxima 16 MiB).
 - **Revision:** measured on the go-reuseport-restored tree (single
-  `reuseport.ListenPacket` socket, `github.com/libp2p/go-reuseport` v0.4.0,
-  datapath Go code otherwise unchanged since the `8988d3b`-era code apart
-  from comments).
+  `reuseport.ListenPacket` socket, `github.com/libp2p/go-reuseport` v0.4.0;
+  `8988d3b`-era datapath) prior to the final per-datagram session-lookup
+  hoist and `Filter` inlining, so these numbers are a conservative
+  pre-optimisation baseline.
 - **CPU definitions:** container cores = (client + server cgroup
   `cpu.stat` usage seconds) / measured wall seconds per trial, medians
   shown. This counts user + system CPU charged to each container cgroup
