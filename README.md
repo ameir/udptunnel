@@ -270,8 +270,8 @@ field names are ignored rather than rejected, so check the daemon's
 * `NoServerRoute`: Optional client boolean, default `false`. The client pins
   the server's public address to the path it currently uses (`ip route get`),
   so that replacing the default route with the tunnel does not loop the outer
-  UDP packets back into it. Set this to `true` to skip that and manage the host
-  route yourself.
+  UDP packets back into it. If the pin cannot be installed the client refuses
+  to start. Set this to `true` to skip that and manage the host route yourself.
 * `Server`: Required UDP address. Use `":PORT"` for server mode and
   `"HOST:PORT"` for client mode.
 * `HeartbeatInterval`: Optional client heartbeat interval in seconds. The
@@ -531,11 +531,11 @@ because it does no crypto; it is not a substitute for WireGuard.
   packet that fits in one UDP datagram. A negative `MTU` is refused too. Use
   the default 1420 unless you have a reason not to; a value above 1472 starts
   with a fragmentation warning instead.
-* **`ip route get` fails or the client logs `warning: could not pin server
-  route`** — the client could not install the `/32` host route to the server.
-  Check that `ip` is present and that you have `CAP_NET_ADMIN`; the tunnel
-  still starts, but replacing the default route with it would then loop the
-  outer UDP packets. See [Routing](#routing).
+* **`could not pin server route`** — the client could not install the `/32`
+  host route to the server, so it refuses to start rather than run with its
+  outer UDP packets liable to loop into the tunnel. Check that `ip` is
+  present and that you have `CAP_NET_ADMIN`. If you pin the route yourself,
+  set `NoServerRoute: true` to skip the built-in pin. See [Routing](#routing).
 * **`UDP_GRO unavailable`** — receiving coalesced datagrams could not be
   enabled (an old kernel or one without UDP_GRO). GSO/GRO degrades to ordinary
   datagrams, so this is informational unless you also see rejected sends.

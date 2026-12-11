@@ -391,7 +391,13 @@ func (t *tunnel) run(ctx context.Context) {
 		if !t.noServerRoute {
 			pinned, err := t.pinServerRoute(raddr.IP)
 			if err != nil {
-				t.log.Printf("warning: could not pin server route: %v", err)
+				// Without the pin, replacing the default route with the
+				// tunnel would loop the outer packets back into it and
+				// blackhole the client. That is a startup failure, not a
+				// warning: refuse to run unpinned. An operator who pins
+				// the route themselves opts out with NoServerRoute.
+				fail("could not pin server route: %v", err)
+				return
 			}
 			if pinned {
 				// Remove the host route on the way out, so a stale /32 does not

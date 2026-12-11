@@ -48,6 +48,10 @@ changes listed below, including a breaking configuration rename.
 * The server route pin is now resolved with `ip route get <server>`, which
   follows the full routing rule set, instead of reading only the main
   table's default route.
+* A client that cannot install the server-route pin now refuses to start
+  instead of logging a warning and running unpinned (which would loop the
+  outer packets into the tunnel once the default route is replaced). Set
+  `NoServerRoute: true` to pin the route yourself and skip the built-in pin.
 * The unauthenticated `auth|` control path now rate-limits each source
   address with a token bucket, and requests with an unknown secret are
   dropped silently instead of answered with `deny|`.
