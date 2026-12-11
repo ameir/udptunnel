@@ -682,9 +682,33 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.Device, sock *net
 			if !ok || raddr == nil {
 				continue
 			}
-			for _, buf := range receiver.packets(msgs, i) {
+			segments := receiver.packets(msgs, i)
+			// Server-mode IPv4 datagrams: resolve the session (and its
+			// assigned address) once per GRO datagram and reuse it for
+			// every segment, instead of a map lookup per segment. All
+			// segments share this datagram's outer address by
+			// construction. A cached session can outlive an eviction by
+			// at most the remainder of this one datagram, which is safe
+			// under the current invariants (sessions are not mutated in
+			// place except for the atomic assigned address, and a live
+			// session's map entry is not removed while traffic flows).
+			// Control/non-IPv4 datagrams and client mode keep the
+			// existing per-packet path (resolved=false).
+			var sess *clientSession
+			var sessAssigned uint32
+			resolved := false
+			if t.server && len(segments) > 0 {
+				if first := segments[0][virtioNetHdrLen:]; len(first) > 0 && first[0]>>4 == 4 {
+					sess = t.lookupSession(raddr)
+					if sess != nil {
+						sessAssigned = sess.assigned.Load()
+					}
+					resolved = true
+				}
+			}
+			for _, buf := range segments {
 				pkt := buf[virtioNetHdrLen:]
-				if !t.acceptInbound(pkt, raddr, pf) {
+				if !t.acceptInboundResolved(pkt, raddr, pf, sess, sessAssigned, resolved) {
 					continue
 				}
 				writeBufs = append(writeBufs, buf)
@@ -924,6 +948,17 @@ func writeTunPacket(iface tun.Device, bufs [][]byte) error {
 // here logs, formats, or allocates: a flood of junk must cost arithmetic, not
 // work. Rejections are summarised periodically by reportDrops.
 func (t *tunnel) acceptInbound(payload []byte, raddr *net.UDPAddr, pf *protocolFilter) bool {
+	return t.acceptInboundResolved(payload, raddr, pf, nil, 0, false)
+}
+
+// acceptInboundResolved is acceptInbound with an optionally pre-resolved
+// server session (see forwardInbound): when resolved is true the caller has
+// already done this datagram's lookupSession and loaded assigned once, so
+// session/assigned are used as given (session may be nil, meaning the
+// datagram's source was unregistered — the per-packet drop counter still
+// applies to every segment). When resolved is false the lookup is done
+// here, exactly as acceptInbound has always done it.
+func (t *tunnel) acceptInboundResolved(payload []byte, raddr *net.UDPAddr, pf *protocolFilter, session *clientSession, assigned uint32, resolved bool) bool {
 	if len(payload) == 0 {
 		return false
 	}
@@ -944,13 +979,18 @@ func (t *tunnel) acceptInbound(payload []byte, raddr *net.UDPAddr, pf *protocolF
 		// client cannot forge without being on-path and breaking its own path
 		// back. The inner source address is entirely client-controlled, so it
 		// is checked against the assignment rather than trusted.
-		session := t.lookupSession(raddr)
+		if !resolved {
+			session = t.lookupSession(raddr)
+			if session != nil {
+				assigned = session.assigned.Load()
+			}
+		}
 		if session == nil {
 			t.drops.unregistered.Add(1)
 			return false
 		}
 		src, ok := ipPacket(payload).sourceUint32()
-		if !ok || src == 0 || src != session.assigned.Load() {
+		if !ok || src == 0 || src != assigned {
 			t.drops.badSource.Add(1)
 			return false
 		}

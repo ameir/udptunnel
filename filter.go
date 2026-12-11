@@ -54,15 +54,12 @@ func (pf *protocolFilter) Filter(b []byte) (drop bool) {
 	// address or forwarded, so it is dropped here rather than written to the
 	// device. The kernel would reject it too, but the length is already known and
 	// the check must not depend on which side of the tunnel the packet arrived.
-	if len(b) < ipv4HeaderLen {
+	// Written as one combined test (short or non-IPv4 also drop) so the
+	// function stays small enough for the compiler to inline at the hot
+	// call site; the truth table is unchanged.
+	if len(b) < ipv4HeaderLen || b[0]>>4 != 4 { // No support for tunneling IPv6
 		return true
 	}
-	ip := ipPacket(b)
-	if ip.Version() != 4 {
-		return true // No support for tunneling IPv6
-	}
-	if ip.Protocol() != tcp && ip.Protocol() != udp {
-		return ip.Protocol() != icmp // Always allow ping
-	}
-	return false
+	p := b[9]
+	return p != tcp && p != udp && p != icmp // Always allow ping
 }
