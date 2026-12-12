@@ -156,8 +156,11 @@ root@client.example.com $ udptunnel /path/to/config.json
 ```
 
 Run without arguments to print usage, and `udptunnel -version` to print the
-version and git revision embedded at build time (`unknown` when built without
-that metadata). The same identity appears in the `loaded config` startup log.
+version and git revision. A `build.sh` release binary reports the stamped
+tag and commit; a plain `go build` falls back to the module pseudo-version
+and VCS revision in the binary's build info (`unknown` only when built
+without any module metadata). The same identity appears in the
+`loaded config` startup log.
 
 Try accessing the other endpoint (example is for client to server):
 

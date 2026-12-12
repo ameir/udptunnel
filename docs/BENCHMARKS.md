@@ -29,8 +29,7 @@ reaches similar throughput at one stream and slightly less at four, at about
 twice the CPU per bit (~1.2 cores/Gbit/s) — it also encrypts and
 authenticates every packet, which udptunnel does not do. Turning GSO/GRO off
 drops udptunnel to ~1.3 Gbit/s at ~2.6 cores/Gbit/s: batching raises
-throughput about 3.6x and cuts the CPU cost per bit roughly fourfold. The raw
-bridge
+throughput about 3.6x and cuts the CPU cost per bit roughly fourfold. The raw bridge
 ceiling (no tunnel) is far above both tunnels, so neither is link-bound;
 both are bound by userspace forwarding work.
 
@@ -100,13 +99,14 @@ counters moving).
   `udpt-bench:latest` (from `ubuntu:24.04`, iperf3 3.16 in-container);
   Podman 5.7.0, Go 1.26.8 building both binaries with `CGO_ENABLED=0`;
   wireguard-go pinned at `v0.0.0-20261024220952-b3bc704ef0ee`
-  (v0.0.20250522), userspace only (no kernel WireGuard). Socket buffers:
+  (3 commits after v0.0.20250522), userspace only (no kernel WireGuard). Socket buffers:
   4 MiB requests granted (host maxima 16 MiB).
 - **Revision:** measured on the go-reuseport-restored tree (single
-  `reuseport.ListenPacket` socket, `github.com/libp2p/go-reuseport` v0.4.0;
-  `8988d3b`-era datapath) prior to the final per-datagram session-lookup
-  hoist and `Filter` inlining, so these numbers are a conservative
-  pre-optimisation baseline.
+  `reuseport.ListenPacket` socket, `github.com/libp2p/go-reuseport` v0.4.0,
+  the `7dd32f8`-era tree) prior to the final per-datagram session-lookup
+  hoist and `Filter` inlining. The datapath baseline this tree carried was
+  the `8988d3b`-era datapath apart from comments at measurement time, so
+  these numbers are a conservative pre-optimisation baseline.
 - **CPU definitions:** container cores = (client + server cgroup
   `cpu.stat` usage seconds) / measured wall seconds per trial, medians
   shown. This counts user + system CPU charged to each container cgroup
@@ -186,5 +186,5 @@ fails loudly rather than reporting numbers.
 * udptunnel does no crypto and is a forwarding ceiling, not a security
   comparison with WireGuard; neither tunnel is link-bound at these rates.
 * Container CPU is a lower bound (see definitions above); absolute Gbit/s
-  drift between whole-matrix runs, so treat the ratios within this table
-  as the result.
+  can drift between whole-matrix runs, so treat the ratios within this
+  table as the result.

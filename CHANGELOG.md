@@ -18,7 +18,7 @@ changes listed below, including a breaking configuration rename.
   (GL.iNet, DD-WRT/OpenWrt): lightweight design intent only, with no router
   benchmark numbers.
 * `scripts/bench/compare.sh` (sequential and `INTERLEAVE=1` modes, per-trial
-  CPU capture), `scripts/bench/profile.sh`, the `ab-*.sh` A/B harnesses, and
+  CPU capture), `scripts/bench/profile.sh`, the `scripts/bench/ab-*.sh` A/B harnesses, and
   `scripts/bench/wguapi.py`: the harnesses behind those numbers.
 * README sections for prerequisites, security model and limitations,
   troubleshooting, contributing, benchmarks, and license.
@@ -118,5 +118,4 @@ Initial tagged release: point-to-point UDP tunnel between a client behind a
 NAT and an internet-reachable server, with a TUN device and a port-based
 protocol filter.
 
-[Unreleased]: https://github.com/ameir/udptunnel/compare/0.0.2...HEAD
 [0.0.2]: https://github.com/ameir/udptunnel/compare/0.0.1...0.0.2

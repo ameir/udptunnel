@@ -31,12 +31,18 @@ If you touch `build.sh` or release packaging, check its output:
 ./dist/udptunnel-amd64 -version
 ```
 
-If you touch the datapath or UDP batching, also run the benchmarks once to make
-sure you have not regressed the hot path:
+If you touch the datapath or UDP batching, also run the datapath
+microbenchmarks (`BenchmarkAcceptInbound*`, `BenchmarkCoalesce`,
+`BenchmarkWriteBatch`, `BenchmarkReceiverPackets`, `BenchmarkFilter`,
+`BenchmarkParseAuthMessage` in `tunnel_bench_test.go`) once to make sure you
+have not regressed the hot path:
 
 ```sh
 go test -run '^$' -bench . ./...
 ```
+
+For end-to-end throughput benchmarks against userspace WireGuard, use
+`docs/BENCHMARKS.md` and `scripts/bench/compare.sh` (see its header).
 
 ## What we look for
 

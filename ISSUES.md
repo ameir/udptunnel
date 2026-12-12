@@ -97,7 +97,8 @@ The control goroutine tracks the applied `current` prefix and checks
 `tunnel_config_test.go`). When a restarted server assigns a
 different address, the client applies the new prefix, removes the superseded
 address with `removeTunnelAddress` (`tunnel.go`), and updates
-`localAddr` (`README.md`, `tunnel_config_test.go`).
+`localAddr` (`tunnel.go`, covered by `TestLocalAddrPrefix` in
+`tunnel_test.go`).
 
 ### 8. [FIXED] Secret bindings are not ownership-checked
 
@@ -142,10 +143,10 @@ preventing both `time.Duration` overflow and `>= 90s` server eviction
 ### 12. [FIXED] `MTU` has no upper bound
 
 `planConfig` (`main.go`) rejects a negative `MTU` and `MTU > maxTunnelMTU`
-(`65507`, `udp_gso.go`, `tunnel.go`); `loadConfig` warns above
-`maxFragmentationFreeMTU` (`1472`) (`main.go`), while `tunnel.run` clamps
-programmatic callers to `maxTunnelMTU` (`tunnel.go`,
-`tunnel_session_test.go`, `README.md`).
+(`65507`, `udp_gso.go`, defined in `tunnel.go`); `loadConfig` (`main.go`)
+warns above `maxFragmentationFreeMTU` (`1472`, defined in `tunnel.go`),
+while `tunnel.run` clamps programmatic callers to `maxTunnelMTU`
+(`tunnel.go`, `tunnel_session_test.go`, `README.md`).
 
 ### 13. [FIXED] `TunnelNetwork` bounds are not validated
 
@@ -207,7 +208,9 @@ instead of calling `time.After` on each retry.
 
 `protocolFilter.Filter` (`filter.go`) drops packets shorter than
 `ipv4HeaderLen` (`20` bytes) uniformly across `acceptInbound` and
-`forwardOutbound` (`tunnel_session_test.go`, `README.md`).
+`forwardOutbound` (the latter exercised in `tunnel_datapath_test.go`,
+`TestForwardOutboundSendsToClient` /
+`TestForwardOutboundDropsUnknownDestination`).
 
 ### 20. [FIXED] `TunnelAddress` is validated even in client mode, where it is ignored
 
@@ -262,8 +265,9 @@ at the old module, so until then build from a clone (see `README.md`).
 
 ### [FIXED] Go package-doc example configs were invalid
 
-`main.go` example configs used `alice-secret`; `validateSecret` requires
-`user:pass` and would refuse to start. The examples now use `alice:hunter2`.
+`main.go` example configs used `alice-secret`; `validateSecret` (`auth.go`)
+requires `user:pass` and would refuse to start. The examples now use
+`alice:hunter2`.
 
 ### [FIXED] Unauthenticated `auth|` path was unbounded and allocation-heavy
 
