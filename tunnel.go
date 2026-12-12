@@ -867,9 +867,11 @@ func (t *tunnel) applyLocalAddr(addr string) {
 // gateway it reports is not the one the packets actually use.
 //
 // If that path already runs through the tunnel device, pinning would create the
-// very loop it is meant to prevent, so the route is left alone. The check uses
-// the device name actually in use, which is kernel-assigned when TunnelDevice is
-// empty.
+// very loop it is meant to prevent, so this returns an error. The caller treats
+// any pin failure as a fatal startup failure and refuses to start; only an
+// operator who opts out with NoServerRoute (checked by the caller, not here)
+// skips pinning altogether. The check uses the device name actually in use,
+// which is kernel-assigned when TunnelDevice is empty.
 //
 // It reports whether this call created the route, so the caller knows whether
 // there is anything to remove on shutdown.
