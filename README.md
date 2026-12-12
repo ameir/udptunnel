@@ -224,9 +224,10 @@ when a policy rule's table has no match, so the server stays off the tunnel even
 if a WAN failover drops the policy route. A main route whose gateway main cannot
 reach is rejected by the kernel, so this fails loudly rather than blackholing.
 
-It is skipped if that path already runs through the tunnel device, since pinning
-it would create the loop it is meant to prevent. Set `NoServerRoute` in the
-client configuration to disable it and manage the host route yourself.
+If that path already runs through the tunnel device, pinning it would create
+the loop it is meant to prevent, so the pin fails and the client refuses to
+start — as it does for any pinning failure. Set `NoServerRoute` in the client
+configuration to disable the pin and manage the host route yourself.
 
 Only a host route the client created is removed on shutdown, so a route an
 operator (or a startup script) installed survives a client restart. A route the
