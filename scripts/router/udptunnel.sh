@@ -1,7 +1,7 @@
 #!/bin/sh
 
 set -eu
-exec > /tmp/vpn.log 2>&1
+exec &> /tmp/vpn.log
 export PATH="/tmp:${PATH}"
 
 # bootstrap.sh must have run first: it blocks LAN clients (table 111
@@ -103,7 +103,7 @@ cat << EOF > ut.json
 EOF
 
 modprobe tun 2>/dev/null || true
-./udptunnel ut.json > ut.log 2>&1 &
+./udptunnel ut.json &> ut.log &
 PID=$!
 
 # Wait for the tunnel to come up, but do not hang forever: a rejected secret
