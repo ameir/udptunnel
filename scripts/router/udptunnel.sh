@@ -63,11 +63,11 @@ esac
 # GitHub's latest-release asset URL is .../releases/latest/download/<asset>;
 # the .../releases/download/latest/<asset> form does not work (404).
 if [ "${UDPTUNNEL_VERSION}" = "latest" ]; then
-    download_url="https://github.com/ameir/udptunnel/releases/latest/download/udptunnel-${arch}"
+    release_slug="latest/download"
 else
-    download_url="https://github.com/ameir/udptunnel/releases/download/${UDPTUNNEL_VERSION}/udptunnel-${arch}"
+    release_slug="download/${UDPTUNNEL_VERSION}"
 fi
-curl --retry 5 -m 30 -C - -fLo udptunnel "${download_url}"
+curl --retry 5 -m 30 -C - -fLo udptunnel "https://github.com/ameir/udptunnel/releases/${release_slug}/udptunnel-${arch}"
 chmod +x udptunnel
 
 # Server + Secret only. No NoServerRoute: the daemon pins the server's /32
