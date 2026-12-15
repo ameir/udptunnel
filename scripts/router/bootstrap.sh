@@ -35,7 +35,10 @@ until curl -m 1 -f https://ifconfig.me; do
     sleep 5
 done
 
-# Download and run the tunnel script.
+# Download and run the tunnel script. Default to the dhcp branch tip so a
+# bare paste in LuCI Local Startup works without pre-setting the variable;
+# a caller-set TUNNEL_SCRIPT_URL still wins.
+: "${TUNNEL_SCRIPT_URL:=https://raw.githubusercontent.com/ameir/udptunnel/dhcp/scripts/router/udptunnel.sh}"
 curl --retry 5 -m 10 -C - -fLo tunnel.sh "${TUNNEL_SCRIPT_URL}"
 chmod +x tunnel.sh
 exec ./tunnel.sh

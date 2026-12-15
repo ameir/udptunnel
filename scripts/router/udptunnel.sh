@@ -1,7 +1,7 @@
 #!/bin/sh
 
-set -eux
-exec &> /tmp/vpn.log
+set -eu
+exec > /tmp/vpn.log 2>&1
 export PATH="/tmp:${PATH}"
 
 # bootstrap.sh must have run first: it blocks LAN clients (table 111
@@ -15,10 +15,35 @@ export PATH="/tmp:${PATH}"
 # client mode) and NetworkAddress was renamed to Server, so neither is set
 # here. Nothing below branches on the version except the download URL.
 
-: "${UDPTUNNEL_VERSION:=0.0.2}"
+: "${UDPTUNNEL_VERSION:=latest}"
 : "${VPN_HOST:=vpn.ameir.net}"
 
-VPN_IP="$(ping -c1 "${VPN_HOST}" | awk -F"[()]" '{print $2}')"
+# Resolve the VPN host's IPv4 address before going further: DNS can lag at
+# boot, and proceeding with an empty address would write a useless Server
+# into the config. Retry for a while (falling back to nslookup/getent if
+# ping's output cannot be parsed), then fail clearly rather than continue.
+# The tunnel is IPv4-only (the daemon pins the server's /32), so only
+# dotted-quad results are accepted.
+VPN_IP=""
+attempt=0
+until [ -n "${VPN_IP}" ]; do
+    VPN_IP="$(ping -c1 -w 5 "${VPN_HOST}" 2>/dev/null | awk -F"[()]" '$2 ~ /^[0-9.]+$/ {print $2; exit}')" || true
+    if [ -z "${VPN_IP}" ]; then
+        VPN_IP="$(nslookup "${VPN_HOST}" 2>/dev/null | awk '/^Name:/{name=1; next} name && /Address/ && $NF ~ /^[0-9.]+$/ {print $NF; exit}')" || true
+    fi
+    if [ -z "${VPN_IP}" ] && command -v getent >/dev/null 2>&1; then
+        VPN_IP="$(getent hosts "${VPN_HOST}" 2>/dev/null | awk '$1 ~ /^[0-9.]+$/ {print $1; exit}')" || true
+    fi
+    if [ -z "${VPN_IP}" ]; then
+        attempt=$((attempt + 1))
+        if [ "${attempt}" -ge 30 ]; then
+            echo "could not resolve ${VPN_HOST}; giving up" >&2
+            exit 1
+        fi
+        echo "waiting to resolve ${VPN_HOST}..."
+        sleep 2
+    fi
+done
 echo "Using VPN_IP ${VPN_IP} (udptunnel ${UDPTUNNEL_VERSION})"
 
 # The shape of the secret ("user:pass", one colon, printable halves) is
@@ -60,7 +85,14 @@ esac
 # -f turns a wrong tag or asset into an immediate failure here, rather than
 # writing the 404 body ("Not Found") to the binary and failing later with a
 # confusing exec error. -C - resumes an interrupted download.
-curl --retry 5 -m 30 -C - -fLo udptunnel "https://github.com/ameir/udptunnel/releases/download/${UDPTUNNEL_VERSION}/udptunnel-${arch}"
+# GitHub's latest-release asset URL is .../releases/latest/download/<asset>;
+# the .../releases/download/latest/<asset> form does not work (404).
+if [ "${UDPTUNNEL_VERSION}" = "latest" ]; then
+    download_url="https://github.com/ameir/udptunnel/releases/latest/download/udptunnel-${arch}"
+else
+    download_url="https://github.com/ameir/udptunnel/releases/download/${UDPTUNNEL_VERSION}/udptunnel-${arch}"
+fi
+curl --retry 5 -m 30 -C - -fLo udptunnel "${download_url}"
 chmod +x udptunnel
 
 # Server + Secret only. No NoServerRoute: the daemon pins the server's /32
@@ -70,8 +102,8 @@ cat << EOF > ut.json
 {"Server":"${VPN_IP}:8700","Secret":"${SECRET_JSON}"}
 EOF
 
-modprobe tun
-./udptunnel ut.json &> ut.log &
+modprobe tun 2>/dev/null || true
+./udptunnel ut.json > ut.log 2>&1 &
 PID=$!
 
 # Wait for the tunnel to come up, but do not hang forever: a rejected secret
