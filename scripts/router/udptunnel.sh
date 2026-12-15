@@ -1,6 +1,6 @@
 #!/bin/sh
 
-set -eu
+set -eux
 exec &> /tmp/vpn.log
 export PATH="/tmp:${PATH}"
 
@@ -77,7 +77,7 @@ cat << EOF > ut.json
 {"Server":"${VPN_IP}:8700","Secret":"${SECRET_JSON}"}
 EOF
 
-modprobe tun 2>/dev/null || true
+modprobe tun
 ./udptunnel ut.json &> ut.log &
 PID=$!
 

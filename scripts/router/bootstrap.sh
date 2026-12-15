@@ -1,5 +1,5 @@
 #!/bin/sh
-set -eu
+set -eux
 exec > /tmp/init.log 2>&1
 
 # Block LAN clients until the tunnel is up. All traffic entering via
