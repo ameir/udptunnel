@@ -18,32 +18,7 @@ export PATH="/tmp:${PATH}"
 : "${UDPTUNNEL_VERSION:=latest}"
 : "${VPN_HOST:=vpn.ameir.net}"
 
-# Resolve the VPN host's IPv4 address before going further: DNS can lag at
-# boot, and proceeding with an empty address would write a useless Server
-# into the config. Retry for a while (falling back to nslookup/getent if
-# ping's output cannot be parsed), then fail clearly rather than continue.
-# The tunnel is IPv4-only (the daemon pins the server's /32), so only
-# dotted-quad results are accepted.
-VPN_IP=""
-attempt=0
-until [ -n "${VPN_IP}" ]; do
-    VPN_IP="$(ping -c1 -w 5 "${VPN_HOST}" 2>/dev/null | awk -F"[()]" '$2 ~ /^[0-9.]+$/ {print $2; exit}')" || true
-    if [ -z "${VPN_IP}" ]; then
-        VPN_IP="$(nslookup "${VPN_HOST}" 2>/dev/null | awk '/^Name:/{name=1; next} name && /Address/ && $NF ~ /^[0-9.]+$/ {print $NF; exit}')" || true
-    fi
-    if [ -z "${VPN_IP}" ] && command -v getent >/dev/null 2>&1; then
-        VPN_IP="$(getent hosts "${VPN_HOST}" 2>/dev/null | awk '$1 ~ /^[0-9.]+$/ {print $1; exit}')" || true
-    fi
-    if [ -z "${VPN_IP}" ]; then
-        attempt=$((attempt + 1))
-        if [ "${attempt}" -ge 30 ]; then
-            echo "could not resolve ${VPN_HOST}; giving up" >&2
-            exit 1
-        fi
-        echo "waiting to resolve ${VPN_HOST}..."
-        sleep 2
-    fi
-done
+VPN_IP="$(ping -c1 "${VPN_HOST}" | awk -F"[()]" '{print $2}')"
 echo "Using VPN_IP ${VPN_IP} (udptunnel ${UDPTUNNEL_VERSION})"
 
 # The shape of the secret ("user:pass", one colon, printable halves) is
