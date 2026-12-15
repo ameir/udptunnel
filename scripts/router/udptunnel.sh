@@ -9,14 +9,10 @@ export PATH="/tmp:${PATH}"
 # adds the tunnel routes below.
 
 
-# Client config for the authenticated daemon, per its README: Server is the
-# endpoint, Secret authenticates, and the server assigns this client's tunnel
-# address from its pool. TunnelAddress is a server-mode field (ignored in
-# client mode) and NetworkAddress was renamed to Server, so neither is set
-# here. Nothing below branches on the version except the download URL.
-
+# Set defaults for the tunnel script. A caller can override these by
+# setting the environment variable before calling this script.
 : "${UDPTUNNEL_VERSION:=latest}"
-: "${VPN_HOST:=vpn.ameir.net}"
+: "${VPN_HOST:=vpn.example.com}"
 
 VPN_IP="$(ping -c1 "${VPN_HOST}" | awk -F"[()]" '{print $2}')"
 echo "Using VPN_IP ${VPN_IP} (udptunnel ${UDPTUNNEL_VERSION})"
@@ -50,16 +46,10 @@ case "$(uname -m)" in
       arch=armv7hf
     fi;;
   *)
-    # Both releases publish the same three hyphenated assets. 0.0.1 also
-    # listed mipsle in its docs, but that asset was never uploaded, so bail
-    # out instead of downloading a 404 page and exec'ing it.
     echo "unsupported architecture: $(uname -m)" >&2
     exit 1;;
 esac
 
-# -f turns a wrong tag or asset into an immediate failure here, rather than
-# writing the 404 body ("Not Found") to the binary and failing later with a
-# confusing exec error. -C - resumes an interrupted download.
 # GitHub's latest-release asset URL is .../releases/latest/download/<asset>;
 # the .../releases/download/latest/<asset> form does not work (404).
 if [ "${UDPTUNNEL_VERSION}" = "latest" ]; then
