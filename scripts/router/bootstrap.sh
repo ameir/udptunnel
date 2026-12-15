@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eux
-exec > /tmp/init.log 2>&1
+exec &> /tmp/init.log
 
 # Block LAN clients until the tunnel is up. All traffic entering via
 # the LAN bridge uses table 111, which has only an unreachable default
