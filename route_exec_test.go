@@ -303,6 +303,25 @@ func TestApplyAssignment(t *testing.T) {
 			t.Fatalf("ip calls = %q, want %q", calls, want)
 		}
 	})
+
+	t.Run("add failure after delete failure does not restore old address", func(t *testing.T) {
+		f := installFakeIP(t, map[string]fakeIPResponse{
+			"addr del 10.10.10.2/24 dev tun0":     {status: 2},
+			"addr replace 10.10.10.3/24 dev tun0": {status: 2},
+			"addr replace 10.10.10.2/24 dev tun0": {},
+		})
+		if err := newRouteTunnel().applyAssignment("tun0", true, oldPrefix, newPrefix); err == nil {
+			t.Fatal("applyAssignment ignored an addr replace failure")
+		}
+		calls := f.calls(t)
+		want := []string{
+			"addr del 10.10.10.2/24 dev tun0",
+			"addr replace 10.10.10.3/24 dev tun0",
+		}
+		if strings.Join(calls, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("ip calls = %q, want %q", calls, want)
+		}
+	})
 }
 
 func mustPrefix(t *testing.T, s string) netip.Prefix {

@@ -541,7 +541,11 @@ func (t *tunnel) run(ctx context.Context) {
 					}
 					// The challenge counts as the server responding, but its
 					// answer needs an assign reply, so arm the deadline again.
-					request = "auth request"
+					if assigned {
+						request = "heartbeat"
+					} else {
+						request = "auth request"
+					}
 					ack.sent()
 					// Start a fresh interval after answering the challenge so
 					// a stale retry tick cannot rotate the nonce while the
@@ -908,13 +912,17 @@ func tunBatchSize(iface tun.Device) int {
 //
 // Failing to remove the old address is survivable: adding next alongside it
 // still leaves the device with an address, so it is logged and adding
-// continues. If adding next fails after the old address was removed, the old
-// address is restored before returning the error, so the device is not left
-// with no IPv4 address at all; the caller still treats the failure as fatal.
+// continues. If adding next fails after the old address was removed (the
+// remove succeeded), the old address is restored before returning the error,
+// so the device is not left with no IPv4 address at all; the caller still
+// treats the failure as fatal.
 func (t *tunnel) applyAssignment(dev string, assigned bool, current, next netip.Prefix) error {
+	var removed bool
 	if assigned && current.IsValid() {
 		if err := t.removeTunnelAddress(dev, current); err != nil {
 			t.log.Printf("could not remove superseded tunnel address %s: %v; adding %s anyway", current, err, next)
+		} else {
+			removed = true
 		}
 	}
 	if err := t.addTunnelAddress(dev, next.String()); err != nil {
@@ -922,7 +930,7 @@ func (t *tunnel) applyAssignment(dev string, assigned bool, current, next netip.
 		// before failing: the device keeps the previous address instead of
 		// ending with none. If the restore also fails the device has no
 		// address, but the failure is still fatal as before.
-		if assigned && current.IsValid() {
+		if removed && assigned && current.IsValid() {
 			if restoreErr := t.addTunnelAddress(dev, current.String()); restoreErr != nil {
 				t.log.Printf("could not restore previous tunnel address %s after failed reassignment: %v", current, restoreErr)
 			} else {
