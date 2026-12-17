@@ -95,10 +95,10 @@ that does not include the password.
 The control goroutine tracks the applied `current` prefix and checks
 `assignmentChanged(assigned, current, prefix)` (`tunnel.go`,
 `tunnel_config_test.go`). When a restarted server assigns a
-different address, the client applies the new prefix, removes the superseded
-address with `removeTunnelAddress` (`tunnel.go`), and updates
-`localAddr` (`tunnel.go`, covered by `TestLocalAddrPrefix` in
-`tunnel_test.go`).
+different address, the client removes the superseded address before adding the
+new prefix with `applyAssignment` (`tunnel.go`), avoiding dependence on
+`promote_secondaries`, and updates `localAddr` (`tunnel.go`, covered by
+`TestLocalAddrPrefix` in `tunnel_test.go`).
 
 ### 8. [FIXED] Secret bindings are not ownership-checked
 

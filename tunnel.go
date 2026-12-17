@@ -457,17 +457,11 @@ func (t *tunnel) run(ctx context.Context) {
 					if !assignmentChanged(assigned, current, prefix) {
 						continue
 					}
-					if err := t.addTunnelAddress(name, prefix.String()); err != nil {
+					if err := t.applyAssignment(name, assigned, current, prefix); err != nil {
 						fail("ip addr error applying assigned address %s: %v", prefix, err)
 						return
 					}
 					if assigned {
-						// Drop the superseded address so the device stops answering on
-						// an address the server no longer routes to. Failing to remove
-						// it is survivable, so it is a warning rather than fatal.
-						if err := t.removeTunnelAddress(name, current); err != nil {
-							t.log.Printf("could not remove superseded tunnel address %s: %v", current, err)
-						}
 						t.log.Printf("server reassigned tunnel address %s -> %s", current, prefix)
 					} else {
 						if !timer.Stop() {
@@ -804,13 +798,48 @@ func tunBatchSize(iface tun.Device) int {
 	return n
 }
 
+// applyAssignment applies next to the tunnel device, replacing current when
+// assigned is true. A reassignment removes the old address before adding the
+// new one: adding first would install next as a secondary IPv4, and deleting
+// the primary then drops every IPv4 address on the device when
+// net.ipv4.conf.<dev>.promote_secondaries=0 (both ip commands still exit 0).
+//
+// Failing to remove the old address is survivable: adding next alongside it
+// still leaves the device with an address, so it is logged and adding
+// continues. If adding next fails after the old address was removed, the old
+// address is restored before returning the error, so the device is not left
+// with no IPv4 address at all; the caller still treats the failure as fatal.
+func (t *tunnel) applyAssignment(dev string, assigned bool, current, next netip.Prefix) error {
+	if assigned && current.IsValid() {
+		if err := t.removeTunnelAddress(dev, current); err != nil {
+			t.log.Printf("could not remove superseded tunnel address %s: %v; adding %s anyway", current, err, next)
+		}
+	}
+	if err := t.addTunnelAddress(dev, next.String()); err != nil {
+		// The old address is gone (it was removed above), so put it back
+		// before failing: the device keeps the previous address instead of
+		// ending with none. If the restore also fails the device has no
+		// address, but the failure is still fatal as before.
+		if assigned && current.IsValid() {
+			if restoreErr := t.addTunnelAddress(dev, current.String()); restoreErr != nil {
+				t.log.Printf("could not restore previous tunnel address %s after failed reassignment: %v", current, restoreErr)
+			} else {
+				t.log.Printf("restored previous tunnel address %s after failed reassignment", current)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
 // addTunnelAddress assigns addr (with its prefix length, e.g. "10.0.0.2/24")
 // to the tunnel device. "replace" is used rather than "add" so this is
 // idempotent: applying the same address twice succeeds, which matters when a
 // client re-applies an assignment it was given.
 //
-// A different address is added alongside any existing one. The caller removes
-// the superseded address, because only it knows which prefix is being replaced.
+// A different address is not added alongside an existing one; applyAssignment
+// removes the superseded address first so reassignment does not depend on the
+// device promoting secondaries.
 func (t *tunnel) addTunnelAddress(dev, addr string) error {
 	out, err := exec.Command("ip", "addr", "replace", addr, "dev", dev).CombinedOutput()
 	if err != nil {

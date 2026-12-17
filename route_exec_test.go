@@ -19,7 +19,8 @@ import (
 // exercised without touching the host's real routing table.
 //
 // responses maps a lowercase subcommand sequence (e.g. "route get" or
-// "route show") to the stdout the fake should emit. Anything not listed prints
+// "route show") or a full argument string (e.g. "addr del 10.0.0.2/24 dev
+// tun0") to the stdout the fake should emit. Anything not listed prints
 // nothing and exits 0; a key mapped to status != 0 exits non-zero.
 type fakeIP struct {
 	dir       string
@@ -48,21 +49,23 @@ func installFakeIP(t *testing.T, responses map[string]fakeIPResponse) *fakeIP {
 	return f
 }
 
-// buildFakeIPScript emits a portable sh script that dispatches on "$1 $2".
+// buildFakeIPScript emits a portable sh script that dispatches on the full
+// argument string first and then on "$1 $2".
 func buildFakeIPScript(logPath string, responses map[string]fakeIPResponse) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("echo \"$*\" >> \"" + logPath + "\"\n")
-	b.WriteString("key=\"$1 $2\"\n")
-	b.WriteString("case \"$key\" in\n")
+	b.WriteString("for key in \"$*\" \"$1 $2\"; do\n")
+	b.WriteString("  case \"$key\" in\n")
 	for key, r := range responses {
-		b.WriteString("  " + shQuote(key) + ")\n")
+		b.WriteString("    " + shQuote(key) + ")\n")
 		if r.stdout != "" {
-			b.WriteString("    printf '%s' " + shQuote(r.stdout) + "\n")
+			b.WriteString("      printf '%s' " + shQuote(r.stdout) + "\n")
 		}
-		b.WriteString("    exit " + itoa(r.status) + " ;;\n")
+		b.WriteString("      exit " + itoa(r.status) + " ;;\n")
 	}
-	b.WriteString("esac\n")
+	b.WriteString("  esac\n")
+	b.WriteString("done\n")
 	b.WriteString("exit 0\n")
 	return b.String()
 }
@@ -223,6 +226,83 @@ func TestAddRemoveTunnelAddress(t *testing.T) {
 	if !strings.Contains(calls[1], "addr del 10.0.0.2/24 dev tun0") {
 		t.Errorf("remove call = %q", calls[1])
 	}
+}
+
+// TestApplyAssignment checks the ordering of the client's address (re)assignment:
+// a reassignment must delete the old address before adding the new one, since
+// adding it as a secondary first loses all IPv4 addresses on delete when
+// promote_secondaries=0. A first assignment only adds.
+func TestApplyAssignment(t *testing.T) {
+	oldPrefix := mustPrefix(t, "10.10.10.2/24")
+	newPrefix := mustPrefix(t, "10.10.10.3/24")
+
+	t.Run("first assignment only adds", func(t *testing.T) {
+		f := installFakeIP(t, map[string]fakeIPResponse{"addr replace": {}})
+		if err := newRouteTunnel().applyAssignment("tun0", false, netip.Prefix{}, newPrefix); err != nil {
+			t.Fatalf("applyAssignment: %v", err)
+		}
+		calls := f.calls(t)
+		want := []string{"addr replace 10.10.10.3/24 dev tun0"}
+		if strings.Join(calls, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("ip calls = %q, want %q", calls, want)
+		}
+	})
+
+	t.Run("reassignment deletes old before adding new", func(t *testing.T) {
+		f := installFakeIP(t, map[string]fakeIPResponse{
+			"addr replace": {},
+			"addr del":     {},
+		})
+		if err := newRouteTunnel().applyAssignment("tun0", true, oldPrefix, newPrefix); err != nil {
+			t.Fatalf("applyAssignment: %v", err)
+		}
+		calls := f.calls(t)
+		want := []string{
+			"addr del 10.10.10.2/24 dev tun0",
+			"addr replace 10.10.10.3/24 dev tun0",
+		}
+		if strings.Join(calls, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("ip calls = %q, want %q", calls, want)
+		}
+	})
+
+	t.Run("delete failure is tolerated and add still runs", func(t *testing.T) {
+		f := installFakeIP(t, map[string]fakeIPResponse{
+			"addr del 10.10.10.2/24 dev tun0":     {status: 2},
+			"addr replace 10.10.10.3/24 dev tun0": {},
+		})
+		if err := newRouteTunnel().applyAssignment("tun0", true, oldPrefix, newPrefix); err != nil {
+			t.Fatalf("applyAssignment: %v", err)
+		}
+		calls := f.calls(t)
+		want := []string{
+			"addr del 10.10.10.2/24 dev tun0",
+			"addr replace 10.10.10.3/24 dev tun0",
+		}
+		if strings.Join(calls, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("ip calls = %q, want %q", calls, want)
+		}
+	})
+
+	t.Run("add failure after delete restores old address", func(t *testing.T) {
+		f := installFakeIP(t, map[string]fakeIPResponse{
+			"addr del 10.10.10.2/24 dev tun0":     {},
+			"addr replace 10.10.10.3/24 dev tun0": {status: 2},
+			"addr replace 10.10.10.2/24 dev tun0": {},
+		})
+		if err := newRouteTunnel().applyAssignment("tun0", true, oldPrefix, newPrefix); err == nil {
+			t.Fatal("applyAssignment ignored an addr replace failure")
+		}
+		calls := f.calls(t)
+		want := []string{
+			"addr del 10.10.10.2/24 dev tun0",
+			"addr replace 10.10.10.3/24 dev tun0",
+			"addr replace 10.10.10.2/24 dev tun0",
+		}
+		if strings.Join(calls, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("ip calls = %q, want %q", calls, want)
+		}
+	})
 }
 
 func mustPrefix(t *testing.T, s string) netip.Prefix {
