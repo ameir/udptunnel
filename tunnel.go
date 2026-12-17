@@ -161,6 +161,10 @@ func (l *logThrottle) allow(now time.Time, interval time.Duration) bool {
 type authChallenge struct {
 	nonce string
 	token string
+	// supportsPreferred reports whether token is a challenge token minted
+	// with the challengeTokenPrefix marker, which means the server accepts
+	// an optional preferred IPv4 in the auth reply to this challenge.
+	supportsPreferred bool
 }
 
 type clientSession struct {
@@ -415,10 +419,11 @@ func (t *tunnel) run(ctx context.Context) {
 			defer wg.Done()
 
 			var assigned bool
-			// current is the prefix last applied to the device. A server restart
-			// reallocates from the start of its pool, so the same secret can come
-			// back with a different address; adopting it is what keeps the tunnel
-			// working without a manual client restart.
+			// current is the prefix last applied to the device. A restarted
+			// server may hand a client back its previous address (stated as a
+			// preferred IPv4 in the challenge reply) or a different one;
+			// adopting a changed address is what keeps the tunnel working
+			// without a manual client restart.
 			var current netip.Prefix
 
 			send := func() {
@@ -442,7 +447,7 @@ func (t *tunnel) run(ctx context.Context) {
 					if !t.checkAuthNonce(ch.nonce) {
 						continue
 					}
-					msg := authPrefix + t.secret + "|" + ch.nonce + "|" + ch.token
+					msg := authChallengeReply(t.secret, ch.nonce, ch.token, ch.supportsPreferred, assigned, current)
 					if _, err := sock.WriteToUDPAddrPort([]byte(msg), raddr.AddrPort()); err != nil && !isDone(runCtx) {
 						t.log.Printf("client auth challenge send error: %v", err)
 					}
@@ -768,11 +773,25 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.Device, sock *net
 // assignmentChanged reports whether a prefix received from the server must be
 // applied to the device. The first assignment always is; a repeat of the current
 // one is not, so a heartbeat does not re-run "ip addr". A different prefix is
-// applied even when one is already in use, because a restarted server
-// reallocates from the start of its pool and the client's old address stops
+// applied even when one is already in use, because the server may reassign
+// (for example after a restart) and the client's old address stops
 // being routed.
 func assignmentChanged(assigned bool, current, next netip.Prefix) bool {
 	return !assigned || next != current
+}
+
+// authChallengeReply builds the client's auth reply to a challenge received
+// from the server: the challenge's nonce and token. When the token announces
+// that the server supports a preferred IPv4 (the challengeTokenPrefix
+// marker) and the client already applied an address, the reply also carries
+// that address as a fifth field, so a restarted server can hand it back
+// instead of reallocating from the start of the pool.
+func authChallengeReply(secret, nonce, token string, supportsPreferred bool, assigned bool, current netip.Prefix) string {
+	msg := authPrefix + secret + "|" + nonce + "|" + token
+	if supportsPreferred && assigned && current.IsValid() {
+		msg += "|" + current.Addr().String()
+	}
+	return msg
 }
 
 // tunBatchSize reports how many packets the device accepts per Read/Write call,
@@ -1069,14 +1088,12 @@ func (t *tunnel) handleAuthRequest(payload []byte, raddr *net.UDPAddr) {
 		t.drops.control.Add(1)
 		return
 	}
-	secret, nonce, token, ok := parseAuthMessage(payload)
+	secret, nonce, token, preferred, ok := parseAuthMessage(payload)
 	if !ok {
 		t.drops.control.Add(1)
 		return
 	}
-
-	ip, status := t.auth.assign(secret)
-	if status != assignOK {
+	if !t.auth.isAllowed(secret) {
 		// Silent drop: answering would leak allow-list membership and turn the
 		// server into a reflector. The counter still makes a sustained attack
 		// visible without logging per event.
@@ -1094,6 +1111,18 @@ func (t *tunnel) handleAuthRequest(payload []byte, raddr *net.UDPAddr) {
 			t.reply(raddr, challengePrefix+string(nonce)+"|"+t.auth.challengeToken(secret, raddr.AddrPort(), now))
 			return
 		}
+	}
+
+	// Only an authenticated request allocates or claims an address, so a
+	// preferred IPv4 is honored only after proof of receipt (or an existing
+	// session for the source).
+	ip, status := t.auth.assignWithPreference(secret, preferred)
+	if status != assignOK {
+		// Silent drop: the secret is not allowed or the pool is exhausted.
+		// Answering would leak allow-list membership and turn the
+		// server into a reflector.
+		t.drops.denied.Add(1)
+		return
 	}
 
 	assigned := t.auth.prefix(ip)
@@ -1288,7 +1317,7 @@ func (t *tunnel) handleChallenge(payload []byte) {
 		return
 	}
 	select {
-	case t.challengeCh <- authChallenge{nonce: nonce, token: token}:
+	case t.challengeCh <- authChallenge{nonce: nonce, token: token, supportsPreferred: challengeTokenSupportsPreferred(token)}:
 	default:
 	}
 }

@@ -127,9 +127,11 @@ mode and is ignored (with a warning) in a client configuration.
 Assignments are stable: the server remembers which address belongs to which
 secret for as long as it runs, so a client that reconnects (or whose public
 UDP address changes) keeps the same tunnel address. Assignments are not
-persisted, so restarting the server re-allocates from the beginning of the pool.
-A running client adopts a changed assignment when its next heartbeat is
-answered, so a server restart does not require restarting the clients.
+persisted, so after a server restart a client that still holds an address
+states it in the challenge reply, and the server reuses that address when
+it is still available; otherwise it reallocates, and a running client adopts
+a changed assignment when its next heartbeat is answered, so a server
+restart does not require restarting the clients.
 
 A secret identifies one device, because a tunnel address can only route to
 one peer. Give each device its own entry in `AllowedClients` rather than sharing

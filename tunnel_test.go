@@ -182,6 +182,82 @@ func TestAssignRejectsUnknownSecret(t *testing.T) {
 	}
 }
 
+func TestAssignWithPreferenceKeepsFreePreferred(t *testing.T) {
+	tun := newTestServerTunnel(t, aliceSecret)
+
+	ip, status := tun.auth.assignWithPreference(aliceSecret, [4]byte{10, 0, 0, 7})
+	if status != assignOK || ip != [4]byte{10, 0, 0, 7} {
+		t.Fatalf("assignWithPreference(alice, 10.0.0.7) = %v, %v; want 10.0.0.7, ok", ip, status)
+	}
+	// An existing binding wins over any preferred address.
+	again, status := tun.auth.assignWithPreference(aliceSecret, [4]byte{10, 0, 0, 8})
+	if status != assignOK || again != ip {
+		t.Fatalf("repeat assignWithPreference = %v, %v; want %v, ok", again, status, ip)
+	}
+	if _, status := tun.auth.assignWithPreference("mallory:pass", [4]byte{10, 0, 0, 2}); status != assignDeniedUnknown {
+		t.Fatalf("assignWithPreference(mallory:pass) = %v, want assignDeniedUnknown", status)
+	}
+}
+
+func TestAssignWithPreferenceIgnoresUnavailablePreferred(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		ip   [4]byte
+	}{
+		{"server address", [4]byte{10, 0, 0, 1}},
+		{"network address", [4]byte{10, 0, 0, 0}},
+		{"broadcast address", [4]byte{10, 0, 0, 255}},
+		{"outside the pool", [4]byte{192, 168, 0, 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tun := newTestServerTunnel(t, aliceSecret)
+			ip, status := tun.auth.assignWithPreference(aliceSecret, tt.ip)
+			if status != assignOK || ip != [4]byte{10, 0, 0, 2} {
+				t.Fatalf("assignWithPreference(alice, %v) = %v, %v; want 10.0.0.2, ok", tt.ip, ip, status)
+			}
+		})
+	}
+}
+
+func TestAssignWithPreferenceIgnoresAddressOwnedByOtherSecret(t *testing.T) {
+	tun := newTestServerTunnel(t, aliceSecret, bobSecret)
+	if _, status := tun.auth.assign(aliceSecret); status != assignOK {
+		t.Fatalf("assign(alice) = %v, want ok", status)
+	}
+	ip, status := tun.auth.assignWithPreference(bobSecret, [4]byte{10, 0, 0, 2})
+	if status != assignOK || ip != [4]byte{10, 0, 0, 3} {
+		t.Fatalf("assignWithPreference(bob, 10.0.0.2) = %v, %v; want 10.0.0.3, ok", ip, status)
+	}
+}
+
+func TestAssignWithPreferenceFirstClientWinsSharedPreferred(t *testing.T) {
+	tun := newTestServerTunnel(t, aliceSecret, bobSecret)
+	ipA, status := tun.auth.assignWithPreference(aliceSecret, [4]byte{10, 0, 0, 5})
+	if status != assignOK || ipA != [4]byte{10, 0, 0, 5} {
+		t.Fatalf("assignWithPreference(alice, 10.0.0.5) = %v, %v; want 10.0.0.5, ok", ipA, status)
+	}
+	ipB, status := tun.auth.assignWithPreference(bobSecret, [4]byte{10, 0, 0, 5})
+	if status != assignOK || ipB != [4]byte{10, 0, 0, 2} {
+		t.Fatalf("assignWithPreference(bob, 10.0.0.5) = %v, %v; want 10.0.0.2, ok", ipB, status)
+	}
+}
+
+func TestAuthChallengeReply(t *testing.T) {
+	current := netip.MustParsePrefix("10.0.0.2/24")
+	base := authChallengeReply(aliceSecret, "n1", "tok", false, true, current)
+	if base != "auth|alice:pass|n1|tok" {
+		t.Fatalf("authChallengeReply without support = %q", base)
+	}
+	supported := authChallengeReply(aliceSecret, "n1", "tok", true, true, current)
+	if supported != "auth|alice:pass|n1|tok|10.0.0.2" {
+		t.Fatalf("authChallengeReply with support and assigned = %q", supported)
+	}
+	unassigned := authChallengeReply(aliceSecret, "n1", "tok", true, false, netip.Prefix{})
+	if unassigned != base {
+		t.Fatalf("authChallengeReply with support but no assigned address = %q", unassigned)
+	}
+}
+
 func TestValidateSecret(t *testing.T) {
 	for _, tt := range []struct {
 		secret string
@@ -499,23 +575,57 @@ func TestParseAuthMessage(t *testing.T) {
 		secret string
 		nonce  string
 		token  string
+		pref   [4]byte
 		ok     bool
 	}{
-		{"auth|alice:pass|n1", aliceSecret, "n1", "", true},
-		{"auth|a b c|n1|tok", "a b c", "n1", "tok", true},
-		{"auth|alice:pass", "", "", "", false},
-		{"auth|alice:pass|", "", "", "", false},
-		{"auth|alice:pass|n1|", "", "", "", false},
-		{"auth|alice:pass|n1|tok|extra", "", "", "", false},
-		{"auth|", "", "", "", false},
-		{"auth", "", "", "", false},
-		{"", "", "", "", false},
-		{"ping|10.0.0.2", "", "", "", false},
+		{"auth|alice:pass|n1", aliceSecret, "n1", "", [4]byte{}, true},
+		{"auth|a b c|n1|tok", "a b c", "n1", "tok", [4]byte{}, true},
+		{"auth|alice:pass", "", "", "", [4]byte{}, false},
+		{"auth|alice:pass|", "", "", "", [4]byte{}, false},
+		{"auth|alice:pass|n1|", "", "", "", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|extra", "", "", "", [4]byte{}, false},
+		{"auth|", "", "", "", [4]byte{}, false},
+		{"auth", "", "", "", [4]byte{}, false},
+		{"", "", "", "", [4]byte{}, false},
+		{"ping|10.0.0.2", "", "", "", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|10.0.0.2", aliceSecret, "n1", "tok", [4]byte{10, 0, 0, 2}, true},
 	} {
-		secret, nonce, token, ok := parseAuthMessage([]byte(tt.in))
-		if secret != tt.secret || string(nonce) != tt.nonce || string(token) != tt.token || ok != tt.ok {
-			t.Errorf("parseAuthMessage(%q) = (%q, %q, %q, %v), want (%q, %q, %q, %v)",
-				tt.in, secret, nonce, token, ok, tt.secret, tt.nonce, tt.token, tt.ok)
+		secret, nonce, token, preferred, ok := parseAuthMessage([]byte(tt.in))
+		if secret != tt.secret || string(nonce) != tt.nonce || string(token) != tt.token || ok != tt.ok || (ok && preferred != tt.pref) {
+			t.Errorf("parseAuthMessage(%q) = (%q, %q, %q, %v, %v), want (%q, %q, %q, %v, %v)",
+				tt.in, secret, nonce, token, ok, preferred, tt.secret, tt.nonce, tt.token, tt.ok, tt.pref)
+		}
+	}
+}
+
+// TestParseAuthMessagePreferred covers the optional fifth field: a strict
+// dotted-quad IPv4 is accepted, anything else makes the message invalid.
+func TestParseAuthMessagePreferred(t *testing.T) {
+	for _, tt := range []struct {
+		in   string
+		pref [4]byte
+		ok   bool
+	}{
+		{"auth|alice:pass|n1|tok|10.0.0.2", [4]byte{10, 0, 0, 2}, true},
+		{"auth|alice:pass|n1|tok|0.0.0.0", [4]byte{0, 0, 0, 0}, true},
+		{"auth|alice:pass|n1|tok|255.255.255.255", [4]byte{255, 255, 255, 255}, true},
+		{"auth|alice:pass|n1|tok|10.0.0", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|10.0.0.2.1", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|256.0.0.1", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|01.2.3.4", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|.1.2.3", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|1.2.3.", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|1.2.3.a", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|10.0.0.2|x", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|10.0.0.2|", [4]byte{}, false},
+		{"auth|alice:pass|n1||10.0.0.2", [4]byte{}, false},
+		{"auth|alice:pass|n1|tok|10.0.0.2|9.9.9.9", [4]byte{}, false},
+	} {
+		_, _, _, preferred, ok := parseAuthMessage([]byte(tt.in))
+		if ok != tt.ok || (ok && preferred != tt.pref) {
+			t.Errorf("parseAuthMessage(%q) = ok=%v preferred=%v, want ok=%v preferred=%v",
+				tt.in, ok, preferred, tt.ok, tt.pref)
 		}
 	}
 }

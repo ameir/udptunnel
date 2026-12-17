@@ -734,15 +734,182 @@ func TestAuthRateLimitDropsFloodBeforeReply(t *testing.T) {
 // beyond the single secret copy, which is the whole point of not using
 // strings.Split on the raw datagram.
 func TestParseAuthMessageAllocationFree(t *testing.T) {
-	payload := []byte("auth|alice:hunter2|nonce123|token456")
+	payload := []byte("auth|alice:hunter2|nonce123|token456|10.0.0.2")
 	allocs := testing.AllocsPerRun(1000, func() {
-		if _, _, _, ok := parseAuthMessage(payload); !ok {
+		if _, _, _, _, ok := parseAuthMessage(payload); !ok {
 			t.Fatal("failed to parse")
 		}
 	})
-	// Exactly one allocation: the secret string used as a map key. Nonce and
-	// token are subslices.
+	// Exactly one allocation: the secret string used as a map key. Nonce,
+	// token, and preferred are subslices or an inline [4]byte.
 	if allocs > 1 {
 		t.Fatalf("parseAuthMessage allocates %v times per call, want <= 1", allocs)
+	}
+}
+
+// newAuthHandshakePeer binds a UDP socket for one client source address and
+// returns it with its address.
+func newAuthHandshakePeer(t *testing.T) (*net.UDPConn, *net.UDPAddr) {
+	t.Helper()
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	t.Cleanup(func() { peer.Close() })
+	return peer, peer.LocalAddr().(*net.UDPAddr)
+}
+
+// readAuthHandshakeReply reads one control-plane reply from c.
+func readAuthHandshakeReply(t *testing.T, c *net.UDPConn) []byte {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 512)
+	n, _, err := c.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read reply: %v", err)
+	}
+	return buf[:n]
+}
+
+// restartChallengeExchange drives one client's handshake against a fresh
+// server: the client sends its initial auth (no token), gets a challenge,
+// then answers with the challenge token and the given preferred IPv4 ("" for
+// the old 4-field form). It returns the assigned prefix.
+func restartChallengeExchange(t *testing.T, tun *tunnel, peer *net.UDPConn, addr *net.UDPAddr, secret, nonce, preferred string) netip.Prefix {
+	t.Helper()
+	tun.handleAuthRequest([]byte("auth|"+secret+"|"+nonce), addr)
+	challengeNonce, token, ok := parseChallengeMessage(readAuthHandshakeReply(t, peer))
+	if !ok || challengeNonce != nonce {
+		t.Fatalf("unexpected challenge for %s: nonce=%q ok=%v", secret, challengeNonce, ok)
+	}
+	if !challengeTokenSupportsPreferred(token) {
+		t.Fatalf("challenge token %q lacks the preferred-support marker", token)
+	}
+	answer := "auth|" + secret + "|" + nonce + "|" + token
+	if preferred != "" {
+		answer += "|" + preferred
+	}
+	tun.handleAuthRequest([]byte(answer), addr)
+	_, prefix, ok := parseAssignMessage(readAuthHandshakeReply(t, peer))
+	if !ok {
+		t.Fatalf("no assign reply for %s", secret)
+	}
+	return prefix
+}
+
+// newAuthHandshakeTunnel creates a fresh test server tunnel whose replies go
+// to a scratch socket, plus the client peer socket and its address.
+func newAuthHandshakeTunnel(t *testing.T, secrets ...string) (*tunnel, *net.UDPConn, *net.UDPAddr) {
+	t.Helper()
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	t.Cleanup(func() { srvConn.Close() })
+	tun := newTestServerTunnel(t, secrets...)
+	tun.ctx = context.Background()
+	tun.replyTo = srvConn
+	peer, addr := newAuthHandshakePeer(t)
+	return tun, peer, addr
+}
+
+// TestAuthChallengePreferredKeepsPreviousAddress simulates a server restart
+// with no in-memory bindings: client B (previous address 10.0.0.3) and client
+// A (previous address 10.0.0.2) each state their previous address in the
+// challenge reply, even though B authenticates first.
+func TestAuthChallengePreferredKeepsPreviousAddress(t *testing.T) {
+	tun, peer, addr := newAuthHandshakeTunnel(t, aliceSecret, bobSecret)
+
+	bPrefix := restartChallengeExchange(t, tun, peer, addr, bobSecret, "nB", "10.0.0.3")
+	aPrefix := restartChallengeExchange(t, tun, peer, addr, aliceSecret, "nA", "10.0.0.2")
+	if aPrefix.String() != "10.0.0.2/24" {
+		t.Fatalf("client A kept %s, want 10.0.0.2/24", aPrefix)
+	}
+	if bPrefix.String() != "10.0.0.3/24" {
+		t.Fatalf("client B kept %s, want 10.0.0.3/24", bPrefix)
+	}
+}
+
+// TestAuthChallengeSamePreferredFirstWins checks that two clients stating the
+// same preferred address cannot both get it: the first does, the second falls
+// back to the lowest free address.
+func TestAuthChallengeSamePreferredFirstWins(t *testing.T) {
+	tun, peer, addr := newAuthHandshakeTunnel(t, aliceSecret, bobSecret)
+
+	bPrefix := restartChallengeExchange(t, tun, peer, addr, bobSecret, "nB", "10.0.0.2")
+	aPrefix := restartChallengeExchange(t, tun, peer, addr, aliceSecret, "nA", "10.0.0.2")
+	if bPrefix.String() != "10.0.0.2/24" {
+		t.Fatalf("first client kept %s, want 10.0.0.2/24", bPrefix)
+	}
+	if aPrefix.String() != "10.0.0.3/24" {
+		t.Fatalf("second client got %s, want the lowest free 10.0.0.3/24", aPrefix)
+	}
+}
+
+// TestAuthChallengeWithoutPreferredAssignsLowest checks the old 4-field
+// challenge reply: the client gets the lowest free address.
+func TestAuthChallengeWithoutPreferredAssignsLowest(t *testing.T) {
+	tun, peer, addr := newAuthHandshakeTunnel(t, aliceSecret)
+
+	prefix := restartChallengeExchange(t, tun, peer, addr, aliceSecret, "n1", "")
+	if prefix.String() != "10.0.0.2/24" {
+		t.Fatalf("assigned %s, want the lowest free 10.0.0.2/24", prefix)
+	}
+}
+
+// TestAuthRequestWithUnverifiableTokenDoesNotClaimPreferred checks that a
+// preferred IPv4 is ignored unless the challenge token verifies for the
+// request's source address, so a spoofed answer cannot claim an address.
+func TestAuthRequestWithUnverifiableTokenDoesNotClaimPreferred(t *testing.T) {
+	tun, peerA, addrA := newAuthHandshakeTunnel(t, aliceSecret)
+
+	// alice's first auth gets a challenge bound to addrA.
+	tun.handleAuthRequest([]byte("auth|alice:pass|n1"), addrA)
+	challengeNonce, token, ok := parseChallengeMessage(readAuthHandshakeReply(t, peerA))
+	if !ok || challengeNonce != "n1" {
+		t.Fatalf("unexpected challenge: nonce=%q ok=%v", challengeNonce, ok)
+	}
+	if len(tun.auth.secretToIP) != 0 {
+		t.Fatal("secret was bound before proof of receipt")
+	}
+
+	// The same token from another source address must not verify, so the
+	// preferred 10.0.0.2 must not be claimed.
+	peerB, addrB := newAuthHandshakePeer(t)
+	tun.handleAuthRequest([]byte("auth|alice:pass|n1|"+token+"|10.0.0.2"), addrB)
+	challengeNonce, _, ok = parseChallengeMessage(readAuthHandshakeReply(t, peerB))
+	if !ok || challengeNonce != "n1" {
+		t.Fatalf("unverifiable token was not answered with a challenge: nonce=%q ok=%v", challengeNonce, ok)
+	}
+	if len(tun.auth.secretToIP) != 0 {
+		t.Fatal("secret was bound despite an unverifiable challenge token")
+	}
+}
+
+// TestChallengeTokenMarker covers the p1: marker: tokens minted by this server
+// carry it, bare tokens still verify, and a tampered token does not.
+func TestChallengeTokenMarker(t *testing.T) {
+	tun := newTestServerTunnel(t, aliceSecret)
+	addrA := netip.MustParseAddrPort("192.0.2.10:10000")
+	now := time.Unix(1700000000, 0)
+
+	tok := tun.auth.challengeToken(aliceSecret, addrA, now)
+	if !challengeTokenSupportsPreferred(tok) {
+		t.Fatal("challenge token does not announce preferred-address support")
+	}
+	if !tun.auth.verifyChallenge(aliceSecret, addrA, tok, now.Add(time.Second)) {
+		t.Fatal("prefixed challenge token was rejected")
+	}
+	bare := tok[len(challengeTokenPrefix):]
+	if challengeTokenSupportsPreferred(bare) {
+		t.Fatal("bare challenge token reported as preferred-capable")
+	}
+	if !tun.auth.verifyChallenge(aliceSecret, addrA, bare, now.Add(time.Second)) {
+		t.Fatal("bare challenge token was rejected")
+	}
+	bad := []byte(tok)
+	bad[len(bad)-1] ^= 0xff
+	if tun.auth.verifyChallenge(aliceSecret, addrA, string(bad), now.Add(time.Second)) {
+		t.Fatal("tampered challenge token was accepted")
 	}
 }

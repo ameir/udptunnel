@@ -24,14 +24,20 @@ import (
 //	client -> server: "auth|<secret>|<nonce>"
 //	server -> client: "challenge|<nonce>|<token>"
 //	client -> server: "auth|<secret>|<nonce>|<token>"
+//	client -> server: "auth|<secret>|<nonce>|<token>|<preferredIPv4>" (optional
+//	                                              fifth field, only when the
+//	                                              challenge token announces support)
 //	server -> client: "assign|<nonce>|<address>/<prefix>"
 //	server -> client: "deny|<nonce>|<reason>"   (legacy: understood by the client,
 //	                                             never sent by this server)
 //
 // The address is deliberately absent from the client message. The server owns
 // the address pool, so it is the only party that decides an address, and it
-// remembers the decision for as long as it runs. A client cannot influence its
-// address by asking for one.
+// remembers the decision for as long as it runs. A client cannot take an
+// address another secret already holds; when a server announces that a client
+// may state a preferred IPv4 in the auth reply to a challenge, the server
+// honors it only for a secret without a binding and only if the address is
+// still available.
 const (
 	authPrefix      = "auth|"
 	challengePrefix = "challenge|"
@@ -43,6 +49,11 @@ const (
 	denyPrefix = "deny|"
 
 	challengeTTL = 15 * time.Second
+
+	// challengeTokenPrefix marks a challenge token minted by a server that also
+	// accepts an optional preferred IPv4 in the auth reply to the challenge.
+	// It is not part of the token's HMAC.
+	challengeTokenPrefix = "p1:"
 )
 
 // hasPrefix reports whether p begins with prefix. It avoids the allocation that
@@ -273,6 +284,13 @@ func (a *serverAuth) sweepLocked(now time.Time) {
 	}
 }
 
+// isAllowed reports whether secret is in the allow-list. The allow-list is
+// immutable after construction, so no lock is needed.
+func (a *serverAuth) isAllowed(secret string) bool {
+	_, ok := a.allowed[secret]
+	return ok
+}
+
 // assign returns the address for secret, allocating the lowest free one if the
 // secret has none yet. A repeat request always returns the same address,
 // which is what keeps a client's address stable across reconnects.
@@ -280,6 +298,15 @@ func (a *serverAuth) sweepLocked(now time.Time) {
 // The pool is only freed when the server restarts, so every allowed secret
 // holds a distinct address for the lifetime of the process.
 func (a *serverAuth) assign(secret string) ([4]byte, assignStatus) {
+	return a.assignWithPreference(secret, [4]byte{})
+}
+
+// assignWithPreference returns the address for secret, allocating the lowest
+// free one if the secret has none yet. A repeat request always returns the
+// same address. When the secret is unbound and preferred is an available
+// address, preferred is kept instead, so a client that already holds an
+// address can keep it across a server restart.
+func (a *serverAuth) assignWithPreference(secret string, preferred [4]byte) ([4]byte, assignStatus) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -289,13 +316,17 @@ func (a *serverAuth) assign(secret string) ([4]byte, assignStatus) {
 	if existing, ok := a.secretToIP[secret]; ok {
 		return existing, assignOK
 	}
-	free, ok := a.freeLocked()
-	if !ok {
-		return [4]byte{}, assignDeniedExhausted
+	ip := preferred
+	if !a.availableLocked(ip) {
+		var ok bool
+		ip, ok = a.freeLocked()
+		if !ok {
+			return [4]byte{}, assignDeniedExhausted
+		}
 	}
-	a.secretToIP[secret] = free
-	a.ipToSecret[free] = secret
-	return free, assignOK
+	a.secretToIP[secret] = ip
+	a.ipToSecret[ip] = secret
+	return ip, assignOK
 }
 
 // prefix formats an assigned address with the pool's prefix length, which is
@@ -396,16 +427,29 @@ func newAuthNonce() string {
 }
 
 // challengeToken mints a stateless proof-of-receipt token bound to secret, addr,
-// and an expiration timestamp.
+// and an expiration timestamp. The token carries challengeTokenPrefix so a
+// client can tell that the server also accepts a preferred IPv4 in the auth
+// reply to the challenge.
 func (a *serverAuth) challengeToken(secret string, addr netip.AddrPort, now time.Time) string {
 	exp := now.Add(challengeTTL).Unix()
 	mac := a.challengeMAC(secret, addr, exp)
-	return strconv.FormatInt(exp, 16) + "-" + hex.EncodeToString(mac)
+	return challengeTokenPrefix + strconv.FormatInt(exp, 16) + "-" + hex.EncodeToString(mac)
+}
+
+// challengeTokenSupportsPreferred reports whether token is a challenge token
+// minted by a server that supports the optional preferred IPv4 in the auth
+// reply to a challenge.
+func challengeTokenSupportsPreferred(token string) bool {
+	return strings.HasPrefix(token, challengeTokenPrefix)
 }
 
 // verifyChallenge reports whether token is an unexpired proof-of-receipt token
-// issued for secret and addr.
+// issued for secret and addr. Tokens with or without the challengeTokenPrefix
+// marker verify: the marker is not part of the MAC.
 func (a *serverAuth) verifyChallenge(secret string, addr netip.AddrPort, token string, now time.Time) bool {
+	if challengeTokenSupportsPreferred(token) {
+		token = token[len(challengeTokenPrefix):]
+	}
 	expStr, macHex, ok := strings.Cut(token, "-")
 	if !ok {
 		return false
@@ -437,50 +481,103 @@ func (a *serverAuth) challengeMAC(secret string, addr netip.AddrPort, exp int64)
 	return m.Sum(nil)
 }
 
-// parseAuthMessage extracts the secret, client nonce, and optional challenge
-// token from "auth|<secret>|<nonce>" or "auth|<secret>|<nonce>|<token>".
+// parseAuthMessage extracts the secret, client nonce, the optional challenge
+// token, and the optional preferred IPv4 from
+// "auth|<secret>|<nonce>",
+// "auth|<secret>|<nonce>|<token>", or
+// "auth|<secret>|<nonce>|<token>|<preferredIPv4>".
 //
 // It runs on the unauthenticated inbound path, before any session exists, so the
 // secret and token are returned as subslices of the datagram rather than copied:
 // no strings.Split and no string() conversion of the payload. A single manual
 // scan is used because a secret (user:pass) may contain ':' but never '|', and
-// the nonce and token are '|'-free. The caller must not retain the returned
-// slices beyond the datagram; the accepted path copies the secret when it stores
-// it in a session.
-func parseAuthMessage(payload []byte) (secret string, nonce, token []byte, ok bool) {
+// the nonce and token are '|'-free; the preferred IPv4 is parsed without
+// allocation. The caller must not retain the returned slices beyond the
+// datagram; the accepted path copies the secret when it stores it in a session.
+func parseAuthMessage(payload []byte) (secret string, nonce, token []byte, preferred [4]byte, ok bool) {
 	if !hasPrefix(payload, authPrefix) {
-		return "", nil, nil, false
+		return "", nil, nil, [4]byte{}, false
 	}
 	rest := payload[len(authPrefix):]
 
 	// Field 1: secret, up to the first '|'.
 	i := indexByte(rest, '|')
 	if i <= 0 {
-		return "", nil, nil, false
+		return "", nil, nil, [4]byte{}, false
 	}
 	secret = string(rest[:i]) // one copy, consumed as a map key on this path
 	rest = rest[i+1:]
 
 	// Field 2: nonce, up to the next '|' or end of datagram.
 	if len(rest) == 0 {
-		return "", nil, nil, false
+		return "", nil, nil, [4]byte{}, false
 	}
 	i = indexByte(rest, '|')
 	if i < 0 {
 		// Two fields: auth|<secret>|<nonce>.
-		return secret, rest, nil, true
+		return secret, rest, nil, [4]byte{}, true
 	}
 	if i == 0 {
-		return "", nil, nil, false
+		return "", nil, nil, [4]byte{}, false
 	}
 	nonce = rest[:i]
 	rest = rest[i+1:]
 
-	// Field 3: token, which may not contain another '|'.
-	if len(rest) == 0 || indexByte(rest, '|') >= 0 {
-		return "", nil, nil, false
+	// Field 3: token, which may not contain another '|' (a '|' here starts
+	// the optional preferred IPv4 field).
+	if len(rest) == 0 {
+		return "", nil, nil, [4]byte{}, false
 	}
-	return secret, nonce, rest, true
+	i = indexByte(rest, '|')
+	if i < 0 {
+		return secret, nonce, rest, [4]byte{}, true
+	}
+	if i == 0 {
+		return "", nil, nil, [4]byte{}, false
+	}
+	token = rest[:i]
+	rest = rest[i+1:]
+	var pref [4]byte
+	if !parseIPv4Strict(rest, &pref) {
+		return "", nil, nil, [4]byte{}, false
+	}
+	return secret, nonce, token, pref, true
+}
+
+// parseIPv4Strict parses a strict dotted-quad IPv4 address: four decimal
+// octets separated by '.', each 0-255, no leading zeros, and no other bytes.
+// It reports whether b is exactly such an address and, when it is, writes the
+// octets into ip.
+func parseIPv4Strict(b []byte, ip *([4]byte)) bool {
+	var addr [4]byte
+	i := 0
+	for o := 0; o < 4; o++ {
+		if o > 0 {
+			if i >= len(b) || b[i] != '.' {
+				return false
+			}
+			i++
+		}
+		start := i
+		val := 0
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			val = val*10 + int(b[i]-'0')
+			if val > 255 {
+				return false
+			}
+			i++
+		}
+		n := i - start
+		if n == 0 || n > 3 || (n > 1 && b[start] == '0') {
+			return false
+		}
+		addr[o] = byte(val)
+	}
+	if i != len(b) {
+		return false
+	}
+	*ip = addr
+	return true
 }
 
 // indexByte returns the index of the first c in b, or -1. It is the byte analog

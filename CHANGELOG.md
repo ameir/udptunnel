@@ -31,6 +31,12 @@ changes listed below, including a breaking configuration rename.
   tests against a fake `ip` executable, and fuzz targets for every
   internet-facing parser.
 * `-version` flag: `udptunnel -version` prints the version and git revision.
+* Challenge tokens now carry a `p1:` version marker, and the auth reply to a
+  challenge may carry an optional preferred IPv4 as a fifth field
+  (`auth|<secret>|<nonce>|<token>|<preferredIPv4>`). A client that already
+  holds a tunnel address states it there, so a restarted server reuses that
+  address when it is still available, instead of reallocating from the start
+  of the pool.
 
 ### Changed
 

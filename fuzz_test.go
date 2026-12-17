@@ -24,13 +24,15 @@ func FuzzParseAuthMessage(f *testing.F) {
 		"auth|s|",
 		"auth|s|n|",
 		"auth|s|n|t|extra",
+		"auth|s|n|t|10.0.0.2",
+		"auth|s|n|t|10.0.0.2|9.9.9.9",
 		"ping|10.0.0.2",
 		"auth|\x00:\xff|\x80\xff|\x01",
 	} {
 		f.Add([]byte(seed))
 	}
 	f.Fuzz(func(t *testing.T, b []byte) {
-		secret, nonce, token, ok := parseAuthMessage(b)
+		secret, nonce, token, _, ok := parseAuthMessage(b)
 		if !ok {
 			return
 		}
