@@ -84,6 +84,9 @@ changes listed below, including a breaking configuration rename.
 
 ### Fixed
 
+* The client now logs a throttled warning (`no response from server for
+  heartbeat/auth request`) when a heartbeat or auth request gets no reply from
+  the server within 2 seconds, instead of failing silently.
 * A negative `MTU` is now rejected at startup instead of silently falling
   back to the default.
 * The startup binary SHA-256 in the `loaded config` log is computed from

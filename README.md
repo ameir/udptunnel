@@ -530,6 +530,12 @@ because it does no crypto; it is not a substitute for WireGuard.
   secret silently (so a spoofer cannot probe the allow-list), so the client
   retries every couple of seconds instead of being told why. Check the server's
   `loaded config` line and `AllowedClients`, and the client's `Secret`.
+* **`no response from server for ...`** — the client logs when a heartbeat
+  gets no reply from the server (after about 2 seconds), including during
+  initial auth retries. The message is throttled to once per heartbeat
+  interval during a long outage, so a single line means the server is
+  unreachable or dropping the client's requests; check server reachability and
+  firewall rules.
 * **`HeartbeatInterval must be at most 60 seconds` (client mode)** — the server
   expires a client after 90 seconds, so longer heartbeats are refused. Lower
   the value.

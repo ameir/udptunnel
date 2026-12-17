@@ -158,6 +158,69 @@ func (l *logThrottle) allow(now time.Time, interval time.Duration) bool {
 	return true
 }
 
+// ackWatch tracks one outstanding client auth/heartbeat request. The control
+// goroutine arms it on every send and clears it on any valid server reply.
+type ackWatch struct {
+	timeout  time.Duration
+	throttle time.Duration
+	timer    *time.Timer
+	pending  bool
+	lastMiss time.Time
+}
+
+func newAckWatch(timeout, throttle time.Duration) *ackWatch {
+	w := &ackWatch{timeout: timeout, throttle: throttle, timer: time.NewTimer(timeout)}
+	if !w.timer.Stop() {
+		select {
+		case <-w.timer.C:
+		default:
+		}
+	}
+	return w
+}
+
+// sent arms the acknowledgement deadline for a newly sent request.
+func (w *ackWatch) sent() {
+	if !w.timer.Stop() {
+		select {
+		case <-w.timer.C:
+		default:
+		}
+	}
+	w.pending = true
+	w.timer.Reset(w.timeout)
+}
+
+// replied clears the outstanding request and throttle state, so a later outage
+// is reported immediately.
+func (w *ackWatch) replied() {
+	if !w.timer.Stop() {
+		select {
+		case <-w.timer.C:
+		default:
+		}
+	}
+	w.pending = false
+	w.lastMiss = time.Time{}
+}
+
+// missed reports whether a missing acknowledgement should be logged now,
+// throttling repeats to one per throttle interval.
+func (w *ackWatch) missed(now time.Time) bool {
+	if !w.pending {
+		return false
+	}
+	w.pending = false
+	if !w.lastMiss.IsZero() && now.Sub(w.lastMiss) < w.throttle {
+		return false
+	}
+	w.lastMiss = now
+	return true
+}
+
+func (w *ackWatch) C() <-chan time.Time { return w.timer.C }
+func (w *ackWatch) stop()               { w.timer.Stop() }
+
 type authChallenge struct {
 	nonce string
 	token string
@@ -426,12 +489,18 @@ func (t *tunnel) run(ctx context.Context) {
 			// without a manual client restart.
 			var current netip.Prefix
 
+			ack := newAckWatch(ackTimeout, beatInterval)
+			defer ack.stop()
+
+			// request names the outstanding send for the missing-reply log.
+			request := "auth request"
 			send := func() {
 				nonce := newAuthNonce()
 				t.setAuthNonce(nonce)
 				if _, err := sock.WriteToUDPAddrPort([]byte(authPrefix+t.secret+"|"+nonce), raddr.AddrPort()); err != nil && !isDone(runCtx) {
 					t.log.Printf("client auth send error: %v", err)
 				}
+				ack.sent()
 			}
 
 			send()
@@ -443,15 +512,25 @@ func (t *tunnel) run(ctx context.Context) {
 				select {
 				case <-runCtx.Done():
 					return
+				case <-ack.C():
+					if ack.missed(time.Now()) {
+						t.log.Printf("no response from server for %s (waited %v, server %s)", request, ackTimeout, raddr)
+					}
 				case ch := <-t.challengeCh:
 					if !t.checkAuthNonce(ch.nonce) {
 						continue
 					}
+					ack.replied()
 					msg := authChallengeReply(t.secret, ch.nonce, ch.token, ch.supportsPreferred, assigned, current)
 					if _, err := sock.WriteToUDPAddrPort([]byte(msg), raddr.AddrPort()); err != nil && !isDone(runCtx) {
 						t.log.Printf("client auth challenge send error: %v", err)
 					}
+					// The challenge counts as the server responding, but its
+					// answer needs an assign reply, so arm the deadline again.
+					request = "auth request"
+					ack.sent()
 				case prefix := <-t.assignCh:
+					ack.replied()
 					// The address is applied here because "ip addr add" blocks,
 					// and this goroutine is the only one allowed to block.
 					if !assignmentChanged(assigned, current, prefix) {
@@ -475,12 +554,19 @@ func (t *tunnel) run(ctx context.Context) {
 					t.applyLocalAddr(prefix.Addr().String())
 					current, assigned = prefix, true
 					t.log.Printf("applied assigned tunnel address %s", prefix)
+					request = "heartbeat"
 				case reason := <-t.denyCh:
 					// The secret is not in the server's allow-list. Retrying
 					// cannot change that, so fail loudly instead of idling.
+					ack.replied()
 					fail("server denied this client: %s", reason)
 					return
 				case <-timer.C:
+					if assigned {
+						request = "heartbeat"
+					} else {
+						request = "auth request"
+					}
 					send()
 					delay := beatInterval
 					if !assigned {

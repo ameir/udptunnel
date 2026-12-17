@@ -375,6 +375,11 @@ func planConfig(config *TunnelConfig) (configPlan, error) {
 // defaultHeartbeatInterval is the client heartbeat when the config omits one.
 const defaultHeartbeatInterval = 30 * time.Second
 
+// ackTimeout is the deadline for the server reply to a client auth/heartbeat
+// request. A missing reply is noticed promptly instead of waiting for the
+// next heartbeat.
+const ackTimeout = 2 * time.Second
+
 // maxHeartbeatSeconds bounds HeartbeatInterval. The server expires a client it
 // has not heard from within serverClientStaleTimeout (90s), so a longer
 // heartbeat would evict a client that is still alive. Bounding it also keeps
