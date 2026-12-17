@@ -120,3 +120,68 @@ func TestAckWatchTimerFires(t *testing.T) {
 	w.sent()
 	fireAck(t, w)
 }
+
+func TestAckWatchRepeatedSendsWhilePendingKeepDeadline(t *testing.T) {
+	const timeout = 60 * time.Millisecond
+	w := newAckWatch(timeout, time.Minute)
+	defer w.stop()
+
+	// Simulate a beat interval shorter than the ack timeout: each send while
+	// the first request is still pending must not push the deadline out.
+	start := time.Now()
+	w.sent()
+	for time.Since(start) < timeout/2 {
+		w.sent()
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case <-w.C():
+		if elapsed := time.Since(start); elapsed > 2*timeout {
+			t.Fatalf("ack timer fired after %v, want about %v", elapsed, timeout)
+		}
+	case <-time.After(3 * timeout):
+		t.Fatalf("ack timer did not fire at the original deadline")
+	}
+	if !w.missed(time.Now()) {
+		t.Fatal("miss was suppressed")
+	}
+	if w.pending {
+		t.Fatal("missed request is still pending")
+	}
+
+	// Once the miss has cleared pending, a later send re-arms the timer.
+	sentAt := time.Now()
+	w.sent()
+	select {
+	case <-w.C():
+		if elapsed := time.Since(sentAt); elapsed > timeout+40*time.Millisecond {
+			t.Fatalf("ack timer after miss fired after %v, want about %v", elapsed, timeout)
+		}
+	case <-time.After(4 * timeout):
+		t.Fatal("ack timer did not re-arm after miss")
+	}
+}
+
+func TestAckWatchSendAfterReplyRearms(t *testing.T) {
+	const timeout = 40 * time.Millisecond
+	w := newAckWatch(timeout, time.Minute)
+	defer w.stop()
+
+	w.sent()
+	time.Sleep(timeout / 4)
+	w.replied()
+	// A send after a reply must start a fresh full timeout.
+	sentAt := time.Now()
+	w.sent()
+	select {
+	case <-w.C():
+		if elapsed := time.Since(sentAt); elapsed < timeout-10*time.Millisecond {
+			t.Fatalf("ack timer fired early, %v after re-arm (want about %v)", elapsed, timeout)
+		}
+	case <-time.After(3 * timeout):
+		t.Fatal("ack timer did not fire after re-arm")
+	}
+	if !w.missed(time.Now()) {
+		t.Fatal("miss after re-arm was suppressed")
+	}
+}

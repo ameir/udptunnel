@@ -179,8 +179,13 @@ func newAckWatch(timeout, throttle time.Duration) *ackWatch {
 	return w
 }
 
-// sent arms the acknowledgement deadline for a newly sent request.
+// sent arms the acknowledgement deadline for a newly sent request. A resend
+// while a request is still outstanding keeps the original deadline, so short
+// heartbeat or retry intervals cannot push the timeout out indefinitely.
 func (w *ackWatch) sent() {
+	if w.pending {
+		return
+	}
 	if !w.timer.Stop() {
 		select {
 		case <-w.timer.C:
@@ -507,6 +512,15 @@ func (t *tunnel) run(ctx context.Context) {
 
 			timer := time.NewTimer(retryInterval)
 			defer timer.Stop()
+			resetTimer := func(delay time.Duration) {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(delay)
+			}
 
 			for {
 				select {
@@ -529,6 +543,14 @@ func (t *tunnel) run(ctx context.Context) {
 					// answer needs an assign reply, so arm the deadline again.
 					request = "auth request"
 					ack.sent()
+					// Start a fresh interval after answering the challenge so
+					// a stale retry tick cannot rotate the nonce while the
+					// assign for the challenge nonce is still in flight.
+					delay := beatInterval
+					if !assigned {
+						delay = retryInterval
+					}
+					resetTimer(delay)
 				case prefix := <-t.assignCh:
 					ack.replied()
 					// The address is applied here because "ip addr add" blocks,
@@ -543,13 +565,7 @@ func (t *tunnel) run(ctx context.Context) {
 					if assigned {
 						t.log.Printf("server reassigned tunnel address %s -> %s", current, prefix)
 					} else {
-						if !timer.Stop() {
-							select {
-							case <-timer.C:
-							default:
-							}
-						}
-						timer.Reset(beatInterval)
+						resetTimer(beatInterval)
 					}
 					t.applyLocalAddr(prefix.Addr().String())
 					current, assigned = prefix, true
