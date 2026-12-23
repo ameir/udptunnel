@@ -6,10 +6,7 @@
 
 package main
 
-import (
-	"errors"
-	"net"
-)
+import "net"
 
 // The outer-socket GSO/GRO helpers only exist on Linux; on other platforms the
 // tunnel compiles but segmentation is unavailable, so callers take the
@@ -22,10 +19,10 @@ import (
 
 const gsoControlSize = 0
 
-// enableUDPGRO is unavailable off Linux.
-func enableUDPGRO(conn *net.UDPConn) error {
-	return errors.New("UDP_GRO is only supported on Linux")
-}
+// enableUDPGRO is a no-op off Linux: UDP_GRO does not exist there, so there is
+// nothing to enable and nothing to report as unavailable (the receive path
+// simply sees uncoalesced datagrams).
+func enableUDPGRO(conn *net.UDPConn) error { return nil }
 
 // gsoSizeFromOOB always reports an uncoalesced datagram off Linux.
 func gsoSizeFromOOB(oob []byte) int { return 0 }
