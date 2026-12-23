@@ -57,10 +57,10 @@ Build with the Go toolchain directly:
 go install github.com/ameir/udptunnel@latest
 ```
 
-That command only works once a new semver tag is cut on a tree declaring
-`module github.com/ameir/udptunnel`: the existing `0.0.1`/`0.0.2` tags point
-at the old `github.com/dsnet/udptunnel` module. Until then, build from a
-clone instead, as below.
+The `go install` command above resolves through the module path, so it works
+from tag `0.0.2` onward; only tags up to `0.0.1` belong to the old
+`github.com/dsnet/udptunnel` module and cannot be installed that way. Pinning
+an older tag means building from a clone instead, as below.
 
 Or build release binaries for Linux amd64, armv7hf (hard-float), and arm64
 from a checkout:

@@ -4,14 +4,21 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.0.2] - 2026-12-24
 
-Release-readiness pass on top of `0.0.2`: documentation, tests, a
-reproducible benchmark against userspace WireGuard, and the user-visible
-changes listed below, including a breaking configuration rename.
+Release-readiness pass: documentation, tests, a reproducible benchmark against
+userspace WireGuard, and the user-visible changes listed below, including a
+breaking configuration rename.
 
 ### Added
 
+* Client authentication and server-side address assignment from a
+  `TunnelNetwork` pool, with stable per-secret assignments.
+* `user:pass` secrets; the server logs the client name and never the password.
+* A pinned host route to the server so replacing the default route with the
+  tunnel does not loop the outer UDP packets.
+* GSO/GRO batching (`UDP_SEGMENT`/`UDP_GRO`) and a batched TUN for throughput.
+* `build.sh` for static Linux amd64/armv7/arm64 release binaries.
 * `docs/BENCHMARKS.md`: measured throughput comparison with `wireguard-go`
   (userspace), with methodology, environment, caveats, and reproduce commands.
 * README and `docs/BENCHMARKS.md` note the intended consumer-router use
@@ -89,8 +96,9 @@ changes listed below, including a breaking configuration rename.
   GSO super-packet crosses the kernel boundary in one read or one write with
   its virtio header, and single packets are forwarded with no copy. Measured on
   the dedicated benchmark host (interleaved paired trials, rootless podman,
-  `performance` governor): 4.71 -> 8.59 Gbit/s at one stream (+82%) and 4.71 ->
-  8.75 Gbit/s at four (+86%), at -42% CPU per bit in both cases; neutral with
+  `performance` governor): 4.71 -> 8.59 Gbit/s at one stream (+82% unpaired
+  median delta) and 4.71 -> 8.75 Gbit/s at four (+86% unpaired median delta;
+  paired ratios x1.808 and x1.863), at -42% CPU per bit in both cases; neutral with
   GSO/GRO off (1.29 Gbit/s before and after, 2.6-2.7 cores/Gbit). Requires a
   kernel with `IFF_VNET_HDR` and TSO
   offloads (any Linux since 2.6.34). No configuration or wire-format change.
@@ -109,6 +117,7 @@ changes listed below, including a breaking configuration rename.
   the server within 2 seconds, instead of failing silently.
 * A negative `MTU` is now rejected at startup instead of silently falling
   back to the default.
+* Stale client sessions are expired and their routes and bindings released.
 * The startup binary SHA-256 in the `loaded config` log is computed from
   `os.Executable` (so it also works when the daemon is started by a bare name
   from `$PATH`) and streamed rather than read whole.
@@ -124,22 +133,6 @@ changes listed below, including a breaking configuration rename.
   bound to it. Session and binding updates are now done in one critical section,
   and a binding is released only when no live session still claims it. This also
   fixes intermittent failures in the takeover/cleanup tests under `-race`.
-
-## [0.0.2] - 2026-12-04
-
-### Added
-
-* Client authentication and server-side address assignment from a
-  `TunnelNetwork` pool, with stable per-secret assignments.
-* `user:pass` secrets; the server logs the client name and never the password.
-* A pinned host route to the server so replacing the default route with the
-  tunnel does not loop the outer UDP packets.
-* GSO/GRO batching (`UDP_SEGMENT`/`UDP_GRO`) and a batched TUN for throughput.
-* `build.sh` for static Linux amd64/armv7/arm64 release binaries.
-
-### Changed
-
-* Stale client sessions are expired and their routes and bindings released.
 
 ## [0.0.1]
 
