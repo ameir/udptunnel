@@ -1,3 +1,5 @@
+//go:build linux
+
 // Copyright 2017, The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE.md file.
@@ -23,25 +25,13 @@ import (
 // MTU-sized datagrams before they hit the network, so peers, routers, and
 // firewalls see exactly what they would have seen unbatched.
 
-const (
-	// maxGSOSegments caps how many datagrams one super-packet may contain. The
-	// kernel also enforces the 64 KiB UDP payload ceiling, which maxGSOBatchBytes
-	// tracks for ordinary MTUs.
-	maxGSOSegments = 64
-
-	// maxGSOBatchBytes bounds one super-packet: the IPv4 payload ceiling
-	// (65535 - 20 IP - 8 UDP). Staying below it means the kernel never has to
-	// reject a coalesced send for size.
-	maxGSOBatchBytes = 1<<16 - 1 - 20 - 8
-)
-
 // gsoControlSize is the control-message space for one 16-bit segment size. It is
 // a variable because CmsgSpace is a function of the platform's ABI alignment.
 var gsoControlSize = unix.CmsgSpace(2)
 
-// enableUDPGRO asks the kernel to coalesce same-flow datagrams on receive. Only
-// datagrams that the peer sent with UDP_SEGMENT are eligible, so this is a no-op
-// in practice until the other endpoint also uses GSO.
+// enableUDPGRO asks the kernel to coalesce consecutive equal-size datagrams
+// sharing the outer 5-tuple on receive (regardless of whether the peer used
+// UDP_SEGMENT). Receivers must validate each inner segment before merging.
 func enableUDPGRO(conn *net.UDPConn) error {
 	raw, err := conn.SyscallConn()
 	if err != nil {
@@ -117,6 +107,12 @@ func appendUDPControl(dst []byte, typ int32, size int) []byte {
 	return dst
 }
 
+// gsoUnsupportedErr reports whether err means the kernel does not implement
+// UDP segmentation at all (as opposed to rejecting one particular datagram).
+func gsoUnsupportedErr(err error) bool {
+	return errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOPROTOOPT)
+}
+
 // isGSORejection reports whether err means the kernel refused the coalesced
 // datagram rather than that the connection itself failed. Such errors are
 // recoverable: fall back to one datagram per message.
@@ -125,22 +121,6 @@ func isGSORejection(err error) bool {
 		errors.Is(err, unix.EINVAL) ||
 		errors.Is(err, unix.EOPNOTSUPP) ||
 		errors.Is(err, unix.ENOPROTOOPT)
-}
-
-// udpAddrEqual compares two UDP addresses without allocating. net.IP.Equal
-// allocates for a 16-byte form; the common case here is a 4-byte IPv4 address.
-func udpAddrEqual(a, b *net.UDPAddr) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil || a.Port != b.Port || a.Zone != b.Zone {
-		return false
-	}
-	ai, bi := a.IP.To4(), b.IP.To4()
-	if ai == nil || bi == nil {
-		return a.IP.Equal(b.IP)
-	}
-	return ai[0] == bi[0] && ai[1] == bi[1] && ai[2] == bi[2] && ai[3] == bi[3]
 }
 
 // gsoCoalescer owns the arena used to build super-packets, so a steady stream of
@@ -165,6 +145,15 @@ func newGSOCoalescer() *gsoCoalescer {
 func (g *gsoCoalescer) reset() {
 	g.data = g.data[:0]
 	g.control = g.control[:0]
+}
+
+// appendControl appends a UDP_SEGMENT control message for seg-byte segments to
+// the control arena and returns it, for a super-packet that was built
+// elsewhere and needs no data copy.
+func (g *gsoCoalescer) appendControl(seg int) []byte {
+	start := len(g.control)
+	g.control = appendGSOSize(g.control, seg)
+	return g.control[start:]
 }
 
 // pack concatenates packets into one super-packet and attaches a UDP_SEGMENT

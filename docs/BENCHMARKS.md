@@ -40,6 +40,48 @@ DD-WRT/OpenWrt routers) absolute rates will be lower — weaker CPUs and
 steady-state allocations, and no crypto) is intended for that class of
 hardware. No router throughput was measured for this table.
 
+### GSO passthrough: the daemon's own TUN device
+
+The daemon used to take the TUN device from `golang.zx2c4.com/wireguard/tun`,
+whose per-packet `Read`/`Write` splits every GSO super-packet the kernel
+produces into per-packet buffers and merges received packets back together
+before writing, copying every forwarded byte twice. The `tun` package in this
+repository now owns the device and moves whole super-packets across the kernel
+boundary. Interleaved paired A/B, same host, rootless podman, `performance`
+governor, 6 trials per leg with the starting leg rotated:
+
+| Streams | Variant | Throughput median Gbit/s | Container CPU cores | Cores per Gbit/s | Paired throughput | Paired cores/Gbit |
+| ------: | ------- | -----------------------: | ------------------: | ---------------: | ----------------: | ----------------: |
+| 1 | before (library TUN) | 4.71 | 2.99 | 0.628 | — | — |
+| 1 | after (own TUN) | 8.59 | 3.14 | 0.367 | x1.808 (6/6 trials) | x0.579 |
+| 4 | before (library TUN) | 4.71 | 3.09 | 0.655 | — | — |
+| 4 | after (own TUN) | 8.75 | 3.32 | 0.380 | x1.863 (6/6 trials) | x0.576 |
+
+Ranges: before 4.54–4.80 (P=1) and 4.63–4.78 (P=4); after 8.47–8.66 and
+8.69–8.79. With GSO/GRO off the change is neutral, and this run reproduces the
+headline table above rather than the rootful figures further down: before
+1.29 Gbit/s at 3.34 cores (2.58 cores/Gbit), after 1.29 Gbit/s at 3.44 cores
+(2.66 cores/Gbit); paired throughput x0.996 at one stream and x1.004 at four.
+The library's userspace GRO, which merges single packets into super-packets
+before writing them, is reproduced by `tun.GRO`.
+
+Two environment settings move the absolute numbers and must be held fixed when
+comparing against the table above:
+
+- **CPU governor.** The same binaries measured 4.44 Gbit/s instead of 4.71
+  before the change, and 6.21 instead of 8.62 after it, under the default
+  `schedutil` (~7-10% lower, ratios unchanged). Run with `performance` and
+  restore `schedutil` afterwards.
+- **Container runtime.** `scripts/bench/compare.sh` runs rootless podman. A
+  rootful podman bridge installs iptables/nftables NAT and filter rules, and
+  with `br_netfilter` loaded every bench packet crosses netfilter and
+  conntrack, which costs per-packet CPU. Measured with the same binaries and
+  harness, the "after" build ran at 6.50 Gbit/s at four streams under rootful
+  podman instead of 8.75, and the GSO-off legs at 1.00 instead of 1.29; the
+  "before" build moved from 4.75 to 4.67. Use rootless podman for
+  comparisons; rootful is only needed to pin containers with `CPUSET_SRV` /
+  `CPUSET_CLI`, and then absolute numbers are not comparable with this table.
+
 ### Optional jumbo-frame experiment (lab/LAN only, not the default)
 
 On the same dedicated host, an interleaved paired A/B compared TUN MTU 1420
@@ -82,6 +124,25 @@ where jumbo packets are likely unsupported (see the MTU caveat in
 field), and only raise TUN MTU to 8960 when the entire underlay path is
 verified 9000 end-to-end (full-size DF ping succeeds, no fragmentation
 counters moving).
+
+
+The jumbo rows above were measured with the library TUN driver on both legs.
+Re-measured with the current code (the daemon's own TUN device) against that
+library build, same method and environment (interleaved paired A/B, rootless
+podman, `performance` governor, 5 trials per leg, fresh boots rotated):
+
+| Streams | Implementation (TUN MTU 8960) | Throughput median Gbit/s | Container CPU cores | Cores per Gbit/s | Paired throughput |
+| ------: | ----------------------------- | -----------------------: | ------------------: | ---------------: | ----------------: |
+| 1 | library TUN (before) | 8.91 (8.86–8.98) | 2.98 | 0.334 | — |
+| 1 | own TUN (after) | 11.10 (11.07–11.16) | 3.27 | 0.295 | x1.247 (5/5 trials) |
+| 4 | library TUN (before) | 8.30 (8.23–8.34) | 2.90 | 0.348 | — |
+| 4 | own TUN (after) | 11.10 (11.07–11.10) | 3.41 | 0.307 | x1.337 (5/5 trials) |
+
+Paired throughput ranges: x1.236–1.257 (P=1) and x1.327–1.349 (P=4). Both
+variations move the whole jumbo result: the own-TUN build is 25–34% faster at
+jumbo than the library build, on top of the +82–86% measured at MTU 1420 in
+the section above, because super-packets are now forwarded without the
+library's per-packet split and re-merge copies.
 
 ## Method and environment
 

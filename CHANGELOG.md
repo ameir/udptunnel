@@ -20,6 +20,9 @@ changes listed below, including a breaking configuration rename.
 * `scripts/bench/compare.sh` (sequential and `INTERLEAVE=1` modes, per-trial
   CPU capture), `scripts/bench/profile.sh`, the `scripts/bench/ab-*.sh` A/B harnesses, and
   `scripts/bench/wguapi.py`: the harnesses behind those numbers.
+* `scripts/bench/ab-vs-wireguard.sh`: three-leg interleaved benchmark of two
+  udptunnel binaries against userspace WireGuard in the same topology, for
+  datapath changes that need both an A/B and the external reference point.
 * README sections for prerequisites, security model and limitations,
   troubleshooting, contributing, benchmarks, and license.
 * `CONTRIBUTING.md`, `SECURITY.md`, this `CHANGELOG.md`, `misc/README.md`
@@ -81,6 +84,23 @@ changes listed below, including a breaking configuration rename.
   (median paired ratio 1.044 at one stream, 1.032 at four) at slightly lower
   container CPU per bit. No configuration or wire-format change.
 * `.gitignore` now covers `dist/`, local binaries, and test/profile artifacts.
+* The TUN device is now owned by the daemon instead of going through
+  `golang.zx2c4.com/wireguard/tun`'s per-packet `Read`/`Write`, so a
+  GSO super-packet crosses the kernel boundary in one read or one write with
+  its virtio header, and single packets are forwarded with no copy. Measured on
+  the dedicated benchmark host (interleaved paired trials, rootless podman,
+  `performance` governor): 4.71 -> 8.59 Gbit/s at one stream (+82%) and 4.71 ->
+  8.75 Gbit/s at four (+86%), at -42% CPU per bit in both cases; neutral with
+  GSO/GRO off (1.29 Gbit/s before and after, 2.6-2.7 cores/Gbit). Requires a
+  kernel with `IFF_VNET_HDR` and TSO
+  offloads (any Linux since 2.6.34). No configuration or wire-format change.
+  The device and its GSO conversion live in the importable package
+  `github.com/ameir/udptunnel/tun`; `golang.zx2c4.com/wireguard` is no longer a
+  dependency.
+* A hand-rolled `recvmmsg` receive path that removed the two per-datagram
+  allocations was written, benchmarked and reverted: it was neutral with
+  GSO/GRO on and cost ~6% cores/Gbit with GSO/GRO off (24% more system CPU
+  with identical syscall counts and sizes). See `ISSUES.md` item 24.
 
 ### Fixed
 

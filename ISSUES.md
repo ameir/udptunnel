@@ -1,7 +1,7 @@
 # Known Issues
 
 Code review of the current tree (`main.go`, `tunnel.go`, `auth.go`, `route.go`,
-`filter.go`, `udp_batch.go`, `udp_gso.go`, `README.md`, and tests). References
+`filter.go`, `udp_batch.go`, `udp_gso_*.go`, `tun/`, `README.md`, and tests). References
 are by function or file name rather than line number, so they survive edits.
 `gofmt`, `go vet ./...`, `go test -race ./...` (including
 `-count=3 -shuffle=on`), and the hot-path allocation tests pass on this tree.
@@ -143,7 +143,7 @@ preventing both `time.Duration` overflow and `>= 90s` server eviction
 ### 12. [FIXED] `MTU` has no upper bound
 
 `planConfig` (`main.go`) rejects a negative `MTU` and `MTU > maxTunnelMTU`
-(`65507`, `udp_gso.go`, defined in `tunnel.go`); `loadConfig` (`main.go`)
+(`65507`, defined in `tunnel.go`); `loadConfig` (`main.go`)
 warns above `maxFragmentationFreeMTU` (`1472`, defined in `tunnel.go`),
 while `tunnel.run` clamps programmatic callers to `maxTunnelMTU`
 (`tunnel.go`, `tunnel_session_test.go`, `README.md`).
@@ -180,7 +180,7 @@ gateway main cannot reach (`README.md`).
 
 `fromServer` (`tunnel.go`) reads the plain immutable `serverUDPAddr`
 pointer (without `atomic.Value`) and delegates to the allocation-free
-`udpAddrEqual` helper (`udp_gso.go`), verified at 0 allocations per
+`udpAddrEqual` helper (`udp_gso_shared.go`), verified at 0 allocations per
 call (`tunnel_session_test.go`).
 
 ### 17. [FIXED] Per-packet/per-batch heap allocations in UDP batching and GSO
@@ -189,14 +189,19 @@ call (`tunnel_session_test.go`).
   `coalesce` and `writeUnbatched` instead of allocating `[][]byte{...}` per
   message, and only allocates `gsoCoalescer` when `gso == true`
   (`udp_batch_linux_test.go`).
-- `udpBatchReceiver.packets` (`udp_batch.go`) reuses a `single [1][]byte`
-  array for uncoalesced datagrams, and `newUDPBatchReceiver` (`udp_batch.go`)
-  only allocates the GRO `arena` when `gro == true`
-  (`udp_gro_test.go`).
-- `appendUDPControl` (`udp_gso.go`) extends `dst` in place when capacity
+- The receive path (`udp_batch.go`) hands each coalesced datagram to the TUN
+  device as one super-packet and each single datagram in place, so no
+  per-packet split buffers are allocated on the inbound path.
+- `appendUDPControl` (`udp_gso_shared.go`) extends `dst` in place when capacity
   suffices instead of allocating `make([]byte, gsoControlSize)`.
 - `forwardOutbound` (`tunnel.go`) compares `[4]byte`
   tunnel IPs directly and reads `t.serverUDPAddr` directly without atomic loads.
+- The inbound GSO conversion (`tun.CompactSuperPacket`, `tun/gso.go`) validates
+  every segment of a coalesced datagram before compacting it in place, and
+  `tun.Builder.Wire` builds the wire form with precomputed header and
+  pseudo-header sums. `BenchmarkCompactGSO` and `BenchmarkGSOBuild`
+  (`tun/gso_test.go`) cover both, and `TestGSOBuildAndCompactAreAllocationFree`
+  pins the zero-allocation property.
 
 ### 18. [FIXED] Retry backoff allocates
 
@@ -249,6 +254,86 @@ The one-datagram staleness bound is stated in code, and
 `TestAcceptInboundResolved` covers the resolved path
 (`tunnel_session_test.go`). A dedicated-host interleaved A/B measured about
 3-4% higher throughput at slightly lower container cores per Gbit/s.
+
+### 24. [REVERTED] Hand-rolled `recvmmsg` to remove the per-datagram allocation
+
+`golang.org/x/net/ipv4`'s `ReadBatch` builds a `net.IP` and a `net.UDPAddr`
+per received datagram (measured: exactly 2 heap objects, ~56 B). Replacing it
+with a direct `recvmmsg` on the socket's `RawConn` and an in-place
+`sockaddr_in` -> `netip.AddrPort` parse did remove every allocation from the
+receive path (0 allocs/datagram, asserted by a test), and its user-space CPU
+was measurably lower: the profile shows the old receive path at 7.49 s
+cumulative dropping to 5.34 s, with x/net's mmsghdrs packing gone.
+
+It was reverted anyway, because it cost more than it saved:
+
+- Default configuration (GSO/GRO on), dedicated host, 6 paired trials per leg:
+  throughput x0.989 and cores/Gbit x1.005 at one stream, x0.997 / x0.995 at
+  four — i.e. no gain at all over the baseline (the earlier "+3.5% at four
+  streams" from a 2-way run did not survive a 3-way paired comparison).
+- GSO/GRO off (one packet per datagram): throughput x1.010 but **cores/Gbit
+  x1.063** at one stream and x1.055 at four, stable over 6 runs. Isolating
+  server/client binaries showed the cost follows the *server* binary.
+- Where the cost goes: user CPU drops 7% (0.57 -> 0.53 cores) but system CPU
+  rises 24% (1.02 -> 1.27 cores). `strace -c` and the write-size histogram
+  show syscall counts and sizes within 3% of baseline; `perf stat` shows
+  instructions within 1.5% but cycles +21%, context switches +53% and CPU
+  migrations +83%. The regression survives CPU pinning, so it is not SMT or
+  migration noise. `gctrace` shows GC cycles 17 -> 2, so it is not GC.
+  A model-assisted review (agy) ranked park/wake churn from faster userspace
+  as the leading explanation, but the measured park counts do not account for
+  the extra kernel time, and the mechanism was not pinned down.
+
+So the receive path keeps x/net's `ReadBatch`: the allocation is real but
+worth only a few percent of CPU at small-packet rates, and every alternative
+(hand-rolled `recvmmsg`, `ReadMsgUDPAddrPort`) either measured worse or trades
+the allocation for more syscalls. If this is revisited, `scripts/bench/
+ab-vs-wireguard.sh BASE CAND EXTRA` is the harness that caught it: it measures
+a third binary alongside base and the full change, which is what separated
+the in-place GRO fix (kept) from the receive rewrite (dropped).
+
+### 25. [FIXED] The TUN device was a per-packet wrapper, so every byte crossed the kernel boundary twice
+
+The TUN device came from `golang.zx2c4.com/wireguard/tun`, whose per-packet
+`Read`/`Write` split each GSO super-packet the kernel produced into per-packet
+buffers (one copy) and merged received packets back together before writing
+(another copy), with one `write()` per merged buffer. Measured with GSO/GRO on
+at 0.87 Gbit/s inbound: 17.8k write syscalls per second, 85% of them carrying
+a single packet.
+
+The `github.com/ameir/udptunnel/tun` package now owns the device: it creates it with
+`IFF_TUN|IFF_NO_PI|IFF_VNET_HDR`, enables `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`
+(plus USO where the kernel has it), and moves whole super-packets across the
+kernel boundary with the 10-byte virtio header:
+
+- outbound: a GSO super-packet read from the device is rebuilt in the tunnel's
+  wire form in one buffer (`tun.Builder.Wire`) and sent as one `UDP_SEGMENT` datagram;
+  a single packet goes out straight from the read buffer after its checksum is
+  completed in place;
+- inbound: a coalesced (`UDP_GRO`) datagram is compacted in place into the
+  super-packet form the device takes (`tun.CompactSuperPacket`), leaving the transport
+  checksum to the kernel; a single packet is written in place; consecutive
+  single TCP packets of one flow are merged into a super-packet (`tun.GRO`)
+  so the device still gets one write per run.
+
+The wire format is unchanged (a run of complete IP packets, the last possibly
+shorter), so an older peer interoperates.
+
+Measured on the dedicated benchmark host (rootless podman, `performance`
+governor, interleaved paired trials with the starting leg rotated), 6 trials
+per leg:
+
+| | base | new | delta |
+|---|---|---|---|
+| P=1 throughput | 4.71 Gbit/s | 8.59 Gbit/s | +82% |
+| P=1 cores/Gbit | 0.628 | 0.367 | -42% |
+| P=4 throughput | 4.71 Gbit/s | 8.75 Gbit/s | +86% |
+| P=4 cores/Gbit | 0.655 | 0.380 | -42% |
+
+(Total container CPU stayed ~3.0-3.3 cores per end at the higher rate.) The
+full numbers, the environment caveats (CPU governor, container runtime), and
+the two later hardening rounds (segment validation, GRO merge rules,
+adversarial fuzz targets) are in `docs/BENCHMARKS.md` and `CHANGELOG.md`.
 
 ## Release-readiness pass (baseline review follow-up)
 

@@ -21,7 +21,9 @@ udptunnel is designed to be lightweight and suitable for consumer-grade
 routers — for example GL.iNet travel routers and DD-WRT/OpenWrt routers — as
 well as ordinary Linux hosts. It ships as a single static binary, forwards
 TUN traffic over UDP only with no encryption overhead, makes no steady-state
-allocations on the datapath, and on the dedicated-host comparison in
+allocations in the forwarding loop itself (the socket receive path builds one
+`net.UDPAddr` per received datagram, measured at a few percent of CPU only at
+small-packet rates), and on the dedicated-host comparison in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) uses roughly half the CPU per bit
 of userspace WireGuard. That host comparison is a measure of relative
 efficiency, not a throughput expectation for a router; absolute rates there
@@ -30,7 +32,8 @@ depend on the router's CPU and its 1500-byte path.
 ## Prerequisites ##
 
 * **Linux** on both endpoints, with the `tun` kernel module or a built-in
-  `/dev/net/tun` device. The daemon creates a TUN interface and configures it,
+  `/dev/net/tun` device that supports `IFF_VNET_HDR` and TCP segmentation
+  offloads (any Linux since 2.6.34). The daemon creates a TUN interface and configures it,
   so check `ls /dev/net/tun` first. On a router, ensure the `tun` module and
   `/dev/net/tun` are available in its firmware — GL.iNet, OpenWrt, and DD-WRT
   variants differ, so do not assume every stock image ships them.
@@ -79,6 +82,13 @@ or, to install it as `udptunnel` on `$PATH`:
 ```
 go install .
 ```
+
+The TUN device and its GSO handling live in
+[`github.com/ameir/udptunnel/tun`](tun), a self-contained package that another
+project can import on its own: it opens a Linux TUN device with
+`IFF_VNET_HDR`, reads and writes whole GSO super-packets with the virtio-net
+header, and converts between that layout and the "one complete IP packet per
+segment" layout used on the wire. It depends only on `golang.org/x/sys/unix`.
 
 ## Usage ##
 Create a server configuration file:

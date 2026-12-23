@@ -54,6 +54,11 @@ func TestParseRouteGet(t *testing.T) {
 			in:      "203.0.113.10 via 192.168.1.1 uid 0\n",
 			wantErr: true,
 		},
+		{
+			name:    "IPv6 nexthop is rejected",
+			in:      "203.0.113.10 via inet6 fe80::1 dev eth0 uid 0\n",
+			wantErr: true,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := parseRouteGet([]byte(tt.in))

@@ -33,8 +33,8 @@ If you touch `build.sh` or release packaging, check its output:
 
 If you touch the datapath or UDP batching, also run the datapath
 microbenchmarks (`BenchmarkAcceptInbound*`, `BenchmarkCoalesce`,
-`BenchmarkWriteBatch`, `BenchmarkReceiverPackets`, `BenchmarkFilter`,
-`BenchmarkParseAuthMessage` in `tunnel_bench_test.go`) once to make sure you
+`BenchmarkWriteBatch`, `BenchmarkCompactGSO`, `BenchmarkGSOBuild`, `BenchmarkFilter`,
+`BenchmarkParseAuthMessage` in `tunnel_bench_test.go`, and the `tun` package benchmarks in `tun/gso_test.go`) once to make sure you
 have not regressed the hot path:
 
 ```sh

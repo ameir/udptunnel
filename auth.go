@@ -54,6 +54,13 @@ const (
 	// accepts an optional preferred IPv4 in the auth reply to the challenge.
 	// It is not part of the token's HMAC.
 	challengeTokenPrefix = "p1:"
+
+	// maxAuthSecretLen, maxAuthNonceLen, and maxAuthTokenLen bound fields
+	// parsed on the unauthenticated auth| path, preventing large heap copies,
+	// ~65 KB nonce reflection, and EMSGSIZE errors on replies.
+	maxAuthSecretLen = 512
+	maxAuthNonceLen  = 64
+	maxAuthTokenLen  = 128
 )
 
 // hasPrefix reports whether p begins with prefix. It avoids the allocation that
@@ -109,6 +116,9 @@ const (
 // may not contain another ':', so the form is unambiguous, and neither half may
 // contain '|', which separates fields in the control protocol.
 func validateSecret(secret string) (name string, err error) {
+	if len(secret) > maxAuthSecretLen {
+		return "", fmt.Errorf("must be at most %d bytes", maxAuthSecretLen)
+	}
 	sep := strings.IndexByte(secret, ':')
 	if sep < 0 {
 		return "", fmt.Errorf("must be in \"user:pass\" form")
@@ -235,6 +245,12 @@ const (
 	// authLimitSweep is how often idle buckets are forgotten, so an attacker
 	// cycling source addresses cannot grow the map without bound.
 	authLimitSweep = time.Minute
+	// authSweepCooldown bounds how often a full table triggers an early sweep,
+	// preventing O(maxAuthBuckets) work per packet under a spoofed-IP flood.
+	authSweepCooldown = time.Second
+	// maxAuthBuckets hard-caps authLimit so randomized spoofed source IPs
+	// cannot OOM-kill the daemon (especially on 128-256 MB routers).
+	maxAuthBuckets = 4096
 )
 
 // allow reports whether addr may send another auth message now, refilling and
@@ -253,7 +269,16 @@ func (a *serverAuth) allow(addr netip.AddrPort, now time.Time) bool {
 		a.lastSweep = now
 	}
 
-	b := a.authLimit[src]
+	b, exists := a.authLimit[src]
+	if !exists && len(a.authLimit) >= maxAuthBuckets {
+		if now.Sub(a.lastSweep) >= authSweepCooldown {
+			a.sweepLocked(now)
+			a.lastSweep = now
+		}
+		if len(a.authLimit) >= maxAuthBuckets {
+			return false
+		}
+	}
 	if b.last.IsZero() {
 		b.tokens = authBurst
 	} else {
@@ -502,7 +527,7 @@ func parseAuthMessage(payload []byte) (secret string, nonce, token []byte, prefe
 
 	// Field 1: secret, up to the first '|'.
 	i := indexByte(rest, '|')
-	if i <= 0 {
+	if i <= 0 || i > maxAuthSecretLen {
 		return "", nil, nil, [4]byte{}, false
 	}
 	secret = string(rest[:i]) // one copy, consumed as a map key on this path
@@ -514,10 +539,13 @@ func parseAuthMessage(payload []byte) (secret string, nonce, token []byte, prefe
 	}
 	i = indexByte(rest, '|')
 	if i < 0 {
+		if len(rest) > maxAuthNonceLen {
+			return "", nil, nil, [4]byte{}, false
+		}
 		// Two fields: auth|<secret>|<nonce>.
 		return secret, rest, nil, [4]byte{}, true
 	}
-	if i == 0 {
+	if i == 0 || i > maxAuthNonceLen {
 		return "", nil, nil, [4]byte{}, false
 	}
 	nonce = rest[:i]
@@ -530,9 +558,12 @@ func parseAuthMessage(payload []byte) (secret string, nonce, token []byte, prefe
 	}
 	i = indexByte(rest, '|')
 	if i < 0 {
+		if len(rest) > maxAuthTokenLen {
+			return "", nil, nil, [4]byte{}, false
+		}
 		return secret, nonce, rest, [4]byte{}, true
 	}
-	if i == 0 {
+	if i == 0 || i > maxAuthTokenLen {
 		return "", nil, nil, [4]byte{}, false
 	}
 	token = rest[:i]
@@ -542,6 +573,29 @@ func parseAuthMessage(payload []byte) (secret string, nonce, token []byte, prefe
 		return "", nil, nil, [4]byte{}, false
 	}
 	return secret, nonce, token, pref, true
+}
+
+// matchAuthHeartbeat reports whether payload is a two-field heartbeat
+// ("auth|<secret>|<nonce>") matching secret, returning nonce as a subslice
+// without allocating.
+func matchAuthHeartbeat(payload []byte, secret string) (nonce []byte, ok bool) {
+	if secret == "" || !hasPrefix(payload, authPrefix) {
+		return nil, false
+	}
+	rest := payload[len(authPrefix):]
+	if len(rest) <= len(secret)+1 || rest[len(secret)] != '|' {
+		return nil, false
+	}
+	for i := 0; i < len(secret); i++ {
+		if rest[i] != secret[i] {
+			return nil, false
+		}
+	}
+	n := rest[len(secret)+1:]
+	if len(n) == 0 || len(n) > maxAuthNonceLen || indexByte(n, '|') >= 0 {
+		return nil, false
+	}
+	return n, true
 }
 
 // parseIPv4Strict parses a strict dotted-quad IPv4 address: four decimal
@@ -598,7 +652,7 @@ func parseChallengeMessage(payload []byte) (nonce, token string, ok bool) {
 		return "", "", false
 	}
 	nonce, token, ok = strings.Cut(string(payload[len(challengePrefix):]), "|")
-	if !ok || nonce == "" || token == "" || strings.ContainsRune(token, '|') {
+	if !ok || nonce == "" || len(nonce) > maxAuthNonceLen || token == "" || len(token) > maxAuthTokenLen || strings.ContainsRune(token, '|') {
 		return "", "", false
 	}
 	return nonce, token, true

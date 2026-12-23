@@ -330,7 +330,6 @@ func TestUDPBatchReceiverSyscallError(t *testing.T) {
 	if len(msgs) != 0 {
 		t.Fatalf("readBatch returned %d messages on error, want 0", len(msgs))
 	}
-	receiver.resetArena()
 }
 
 // TestUDPBatchSenderSyscallError is the send-side counterpart: a failed
@@ -344,24 +343,112 @@ func TestUDPBatchSenderSyscallError(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := peer.LocalAddr().(*net.UDPAddr)
-	peer.Close() // writes now fail with ECONNREFUSED after the first ICMP
+	peer.Close() // nothing listening, so writes provoke an ICMP unreachable
 
-	sender := newUDPBatchSender(peer, false)
-	packets := make([]udpPacket, 8)
-	for i := range packets {
-		packets[i] = udpPacket{data: []byte{byte(i)}, addr: dst}
+	// Use a connected UDP socket with a non-nil Addr (required by x/net) so
+	// repeated sends to the closed peer surface the raw ICMP ECONNREFUSED
+	// syscall error (-1) from sendmmsg rather than net.ErrClosed from a closed
+	// Go socket.
+	conn, err := net.DialUDP("udp4", nil, dst)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer conn.Close()
 
-	// A negative sent count must never escape, whichever way WriteBatch fails.
-	sent, err := sender.WriteBatch(packets)
-	if sent < 0 {
-		t.Fatalf("WriteBatch returned negative count %d", sent)
+	sender := newUDPBatchSender(conn, false)
+	packets := []udpPacket{{data: []byte{1}, addr: dst}}
+
+	for attempt := 0; attempt < 50; attempt++ {
+		sent, err := sender.WriteBatch(packets)
+		if sent < 0 {
+			t.Fatalf("WriteBatch returned negative count %d", sent)
+		}
+		if sent > len(packets) {
+			t.Fatalf("WriteBatch returned %d, more than the %d packets given", sent, len(packets))
+		}
+		if err != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if sent > len(packets) {
-		t.Fatalf("WriteBatch returned %d, more than the %d packets given", sent, len(packets))
+	t.Skip("no ICMP ECONNREFUSED surfaced; cannot exercise the failure path here")
+}
+
+func TestShouldDisableGSO(t *testing.T) {
+	conn := listenUDPTestSocket(t)
+	defer conn.Close()
+	sender := newUDPBatchSender(conn, true)
+
+	plain := []ipv4.Message{{}}
+	segmented := []ipv4.Message{{OOB: appendGSOSize(nil, 1420)}}
+
+	// Ordinary unsegmented EMSGSIZE/EINVAL must NOT disable GSO.
+	for _, err := range []error{unix.EMSGSIZE, unix.EINVAL} {
+		if sender.shouldDisableGSO(plain, 0, err) {
+			t.Fatalf("unsegmented %v wrongly disabled GSO", err)
+		}
+		if !sender.shouldDisableGSO(segmented, 0, err) {
+			t.Fatalf("segmented %v failed to disable GSO", err)
+		}
 	}
-	if err == nil {
-		t.Skip("write unexpectedly succeeded; cannot exercise the failure path here")
+	// Global unsupported errors disable GSO regardless of OOB.
+	for _, err := range []error{unix.EOPNOTSUPP, unix.ENOPROTOOPT} {
+		if !sender.shouldDisableGSO(plain, 0, err) {
+			t.Fatalf("global %v failed to disable GSO", err)
+		}
+	}
+	// Transient errors never disable GSO.
+	for _, err := range []error{unix.EAGAIN, unix.ENOBUFS} {
+		if sender.shouldDisableGSO(segmented, 0, err) {
+			t.Fatalf("transient %v wrongly disabled GSO", err)
+		}
+	}
+}
+
+func TestEnsureBufsExponentialGrowth(t *testing.T) {
+	conn := listenUDPTestSocket(t)
+	defer conn.Close()
+	sender := newUDPBatchSender(conn, false)
+	initial := cap(sender.bufs)
+	sender.ensureBufs(initial + 1)
+	if got, want := cap(sender.bufs), initial*2; got < want {
+		t.Fatalf("ensureBufs(%d) cap = %d, want at least %d", initial+1, got, want)
+	}
+}
+
+func TestUDPBatchSenderBuiltSuperPacketEndToEnd(t *testing.T) {
+	server := listenUDPTestSocket(t)
+	defer server.Close()
+	client := listenUDPTestSocket(t)
+	defer client.Close()
+
+	sender := newUDPBatchSender(client, true)
+	dst := server.LocalAddr().(*net.UDPAddr)
+
+	const segSize = 1420
+	built := make([]byte, 3*segSize)
+	for i := 0; i < 3; i++ {
+		built[i*segSize] = byte(0xC0 + i)
+	}
+	n, err := sender.WriteBatch([]udpPacket{{data: built, addr: dst, gso: segSize}})
+	if err != nil {
+		t.Fatalf("WriteBatch built super-packet: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("WriteBatch sent %d, want 1", n)
+	}
+	if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1<<16)
+	for i := 0; i < 3; i++ {
+		got, _, err := server.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("segment %d: %v", i, err)
+		}
+		if got != segSize || buf[0] != byte(0xC0+i) {
+			t.Fatalf("segment %d = (len %d, first %#x), want (%d, %#x)", i, got, buf[0], segSize, byte(0xC0+i))
+		}
 	}
 }
 
@@ -482,5 +569,126 @@ func TestWriteUnbatchedResumesFromOffset(t *testing.T) {
 	_ = server.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	if _, _, err := server.ReadFromUDP(buf); err == nil {
 		t.Fatal("a packet before the start offset was resent")
+	}
+}
+
+// TestCoalescePassesBuiltSuperPacketThrough verifies a super-packet the TUN
+// side already built is sent as one message with its own segment size and
+// without being copied or merged with its neighbours.
+func TestCoalescePassesBuiltSuperPacketThrough(t *testing.T) {
+	conn := listenUDPTestSocket(t)
+	defer conn.Close()
+
+	sender := newUDPBatchSender(conn, true)
+	dst := conn.LocalAddr().(*net.UDPAddr)
+
+	built := make([]byte, 3*1420)
+	for i := 0; i < 3; i++ {
+		built[i*1420] = 0x45
+		built[i*1420+1] = byte(i + 1)
+	}
+	single := func(b byte) udpPacket {
+		return udpPacket{data: bytes.Repeat([]byte{b}, 1420), addr: dst}
+	}
+	packets := []udpPacket{single(1), {data: built, addr: dst, gso: 1420}, single(2)}
+
+	msgs, counts := sender.coalesce(packets)
+	if len(msgs) != 3 {
+		t.Fatalf("coalesce produced %d messages, want 3 (a built super-packet is not merged)", len(msgs))
+	}
+	if want := []int{1, 1, 1}; !slices.Equal(counts, want) {
+		t.Fatalf("counts = %v, want %v", counts, want)
+	}
+	if got := udpSegmentSize(msgs[1].OOB); got != 1420 {
+		t.Fatalf("built super-packet segment size = %d, want 1420", got)
+	}
+	if &msgs[1].Buffers[0][0] != &built[0] {
+		t.Fatal("built super-packet was copied instead of sent as it is")
+	}
+	if len(msgs[1].Buffers[0]) != len(built) {
+		t.Fatalf("built super-packet length = %d, want %d", len(msgs[1].Buffers[0]), len(built))
+	}
+}
+
+// TestCoalesceSplitsBuiltSuperPacketWithoutGSO verifies that when segmentation
+// is unavailable a built super-packet goes out as its individual segments
+// rather than as one oversized datagram.
+func TestCoalesceSplitsBuiltSuperPacketWithoutGSO(t *testing.T) {
+	conn := listenUDPTestSocket(t)
+	defer conn.Close()
+
+	sender := newUDPBatchSender(conn, false)
+	dst := conn.LocalAddr().(*net.UDPAddr)
+
+	built := make([]byte, 3*1420)
+	for i := 0; i < 3; i++ {
+		built[i*1420] = byte(0xA0 + i)
+	}
+	packets := []udpPacket{{data: built, addr: dst, gso: 1420}}
+
+	msgs, counts := sender.coalesce(packets)
+	if len(msgs) != 3 {
+		t.Fatalf("coalesce produced %d messages, want 3 segments", len(msgs))
+	}
+	for i, m := range msgs {
+		if len(m.OOB) != 0 {
+			t.Fatalf("segment %d carries a control message without GSO", i)
+		}
+		if len(m.Buffers[0]) != 1420 {
+			t.Fatalf("segment %d length = %d, want 1420", i, len(m.Buffers[0]))
+		}
+		if m.Buffers[0][0] != byte(0xA0+i) {
+			t.Fatalf("segment %d starts with %#x, want %#x", i, m.Buffers[0][0], byte(0xA0+i))
+		}
+	}
+	// Only the last segment completes the input packet, so a partial send
+	// retries from the right packet.
+	if want := []int{0, 0, 1}; !slices.Equal(counts, want) {
+		t.Fatalf("counts = %v, want %v", counts, want)
+	}
+}
+
+// TestWriteBatchSplitsBuiltSuperPacketOnGSORejection verifies that a built
+// super-packet still reaches the peer as separate datagrams when the kernel
+// cannot segment, which is the fallback path taken on EMSGSIZE/EINVAL.
+func TestWriteBatchSplitsBuiltSuperPacketOnGSORejection(t *testing.T) {
+	server := listenUDPTestSocket(t)
+	defer server.Close()
+	client := listenUDPTestSocket(t)
+	defer client.Close()
+
+	sender := newUDPBatchSender(client, true)
+	dst := server.LocalAddr().(*net.UDPAddr)
+
+	if err := server.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	const segSize = 1420
+	built := make([]byte, 3*segSize)
+	for i := 0; i < 3; i++ {
+		built[i*segSize] = byte(0xB0 + i)
+	}
+	// Force the fallback the same way a GSO rejection does.
+	n, err := sender.writeUnbatched([]udpPacket{{data: built, addr: dst, gso: segSize}}, 0)
+	if err != nil {
+		t.Fatalf("writeUnbatched: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("writeUnbatched sent %d packets, want 1 (its segments)", n)
+	}
+
+	buf := make([]byte, 1<<16)
+	for i := 0; i < 3; i++ {
+		got, _, err := server.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("segment %d: %v", i, err)
+		}
+		if got != segSize {
+			t.Fatalf("segment %d length = %d, want %d", i, got, segSize)
+		}
+		if buf[0] != byte(0xB0+i) {
+			t.Fatalf("segment %d starts with %#x, want %#x", i, buf[0], byte(0xB0+i))
+		}
 	}
 }

@@ -25,17 +25,18 @@ const (
 	// oobSpaceSize leaves room for the UDP_GRO control message carrying a
 	// coalesced datagram's segment size.
 	oobSpaceSize = 64
-
-	// maxGROSpare is the spare capacity reserved behind each packet handed to
-	// the TUN device. The device's own GRO appends into that space when it
-	// merges a flow, and it refuses to merge at all without it.
-	maxGROSpare = 64 << 10
 )
 
 // udpPacket is one tunneled IP packet and the peer it should be sent to.
+//
+// When gso is non-zero the packet is already a complete UDP_SEGMENT
+// super-packet in the tunnel's wire form: data holds consecutive IP packets
+// of gso bytes each (the last possibly shorter), so it goes out as one message
+// with that segment size and is never copied or re-coalesced.
 type udpPacket struct {
 	data []byte
 	addr *net.UDPAddr
+	gso  int
 }
 
 // udpBatchSender writes tunneled packets with sendmmsg, coalescing runs of
@@ -70,7 +71,7 @@ func newUDPBatchSender(conn *net.UDPConn, gso bool) *udpBatchSender {
 
 func (s *udpBatchSender) ensureBufs(n int) {
 	if cap(s.bufs) < n {
-		s.bufs = make([][1][]byte, n)
+		s.bufs = make([][1][]byte, n, max(n, cap(s.bufs)*2))
 	} else if len(s.bufs) < n {
 		s.bufs = s.bufs[:n]
 	}
@@ -78,6 +79,7 @@ func (s *udpBatchSender) ensureBufs(n int) {
 
 func (s *udpBatchSender) appendMsg(data []byte, addr *net.UDPAddr, oob []byte) {
 	idx := len(s.msgs)
+	s.ensureBufs(idx + 1)
 	s.bufs[idx][0] = data
 	s.msgs = append(s.msgs, ipv4.Message{
 		Buffers: s.bufs[idx][:],
@@ -116,10 +118,12 @@ func (s *udpBatchSender) WriteBatch(packets []udpPacket) (int, error) {
 		sentMsgs += n
 
 		if err != nil {
-			// A kernel that cannot segment rejects the coalesced message with
-			// EMSGSIZE/EINVAL. Disable GSO and resend the remainder one
-			// datagram at a time rather than dropping traffic.
-			if s.gsoEnabled && isGSORejection(err) {
+			// Only disable GSO when the kernel actually rejected segmentation:
+			// either the socket option is unsupported globally, or the failing
+			// message itself carried a UDP_SEGMENT control message. A single
+			// EMSGSIZE/EINVAL on an ordinary unsegmented datagram must not
+			// permanently turn off GSO for the whole process.
+			if s.gsoEnabled && s.shouldDisableGSO(msgs, sentMsgs, err) {
 				s.gsoEnabled = false
 				return s.writeUnbatched(packets, sentPkts)
 			}
@@ -132,32 +136,58 @@ func (s *udpBatchSender) WriteBatch(packets []udpPacket) (int, error) {
 	return sentPkts, nil
 }
 
-// writeUnbatched sends packets[start:] as one message each.
+// shouldDisableGSO reports whether err on msgs[failIdx] indicates that UDP
+// segmentation offload itself is unsupported or rejected, rather than a
+// per-packet error on an ordinary unsegmented datagram.
+func (s *udpBatchSender) shouldDisableGSO(msgs []ipv4.Message, failIdx int, err error) bool {
+	if !isGSORejection(err) {
+		return false
+	}
+	if gsoUnsupportedErr(err) {
+		return true
+	}
+	return failIdx >= 0 && failIdx < len(msgs) && udpSegmentSize(msgs[failIdx].OOB) > 0
+}
+
+// writeUnbatched sends packets[start:] with one datagram per message, which is
+// what the kernel is left with when it rejects segmentation. A super-packet is
+// split back into its segments here, one datagram each.
 func (s *udpBatchSender) writeUnbatched(packets []udpPacket, start int) (int, error) {
-	sent := start
-	for sent < len(packets) {
-		end := sent + maxUDPSendBatch
-		if end > len(packets) {
-			end = len(packets)
-		}
-
+	sendOne := func(data []byte, addr *net.UDPAddr) error {
 		s.msgs = s.msgs[:0]
-		s.ensureBufs(end - sent)
-		for _, p := range packets[sent:end] {
-			s.appendMsg(p.data, p.addr, nil)
-		}
-
+		s.appendMsg(data, addr, nil)
 		n, err := s.conn.WriteBatch(s.msgs, 0)
 		if n < 0 {
 			n = 0
 		}
-		sent += n
 		if err != nil {
-			return sent, err
+			return err
 		}
 		if n == 0 {
-			return sent, io.ErrNoProgress
+			return io.ErrNoProgress
 		}
+		return nil
+	}
+	sent := start
+	for sent < len(packets) {
+		p := packets[sent]
+		if p.gso <= 0 {
+			if err := sendOne(p.data, p.addr); err != nil {
+				return sent, err
+			}
+			sent++
+			continue
+		}
+		for off := 0; off < len(p.data); off += p.gso {
+			end := off + p.gso
+			if end > len(p.data) {
+				end = len(p.data)
+			}
+			if err := sendOne(p.data[off:end], p.addr); err != nil {
+				return sent, err
+			}
+		}
+		sent++
 	}
 	return sent, nil
 }
@@ -172,6 +202,27 @@ func (s *udpBatchSender) coalesce(packets []udpPacket) ([]ipv4.Message, []int) {
 
 	if !s.gsoEnabled {
 		for _, p := range packets {
+			if p.gso > 0 {
+				// A super-packet may not go out segmented once the kernel has
+				// rejected segmentation, so its segment size is honoured by
+				// sending each segment as its own datagram. Only the last
+				// segment completes the input packet, so the counts stay aligned
+				// with the caller's packet slice: a partial send then retries
+				// from the right packet instead of dropping the rest.
+				for off := 0; off < len(p.data); off += p.gso {
+					end := off + p.gso
+					if end > len(p.data) {
+						end = len(p.data)
+					}
+					s.appendMsg(p.data[off:end], p.addr, nil)
+					if end == len(p.data) {
+						s.counts = append(s.counts, 1)
+					} else {
+						s.counts = append(s.counts, 0)
+					}
+				}
+				continue
+			}
 			s.appendMsg(p.data, p.addr, nil)
 			s.counts = append(s.counts, 1)
 		}
@@ -182,6 +233,17 @@ func (s *udpBatchSender) coalesce(packets []udpPacket) ([]ipv4.Message, []int) {
 
 	for i := 0; i < len(packets); {
 		first := packets[i]
+
+		// A super-packet the TUN side already built goes out as it is: the
+		// data is already the wire form and the segment size is already known,
+		// so no copy or run detection is needed.
+		if first.gso > 0 {
+			s.appendMsg(first.data, first.addr, s.gso.appendControl(first.gso))
+			s.counts = append(s.counts, 1)
+			i++
+			continue
+		}
+
 		seg := len(first.data)
 
 		if seg == 0 || seg > maxGSOBatchBytes {
@@ -196,7 +258,7 @@ func (s *udpBatchSender) coalesce(packets []udpPacket) ([]ipv4.Message, []int) {
 		j := i + 1
 		for j < len(packets) && j-i < maxGSOSegments {
 			p := packets[j]
-			if len(p.data) != seg || !udpAddrEqual(p.addr, first.addr) {
+			if p.gso > 0 || len(p.data) != seg || !udpAddrEqual(p.addr, first.addr) {
 				break
 			}
 			if (j-i+1)*seg > maxGSOBatchBytes {
@@ -232,15 +294,9 @@ type udpBatchReceiver struct {
 	msgs     []ipv4.Message
 	// raw holds the full buffers (headroom included); msgs[i].Buffers points
 	// at raw[i][headroom:] so recvmmsg writes the payload at the right offset.
+	// The headroom is where a written packet's virtio header goes, so a
+	// received datagram can be handed to the TUN device without being moved.
 	raw [][]byte
-	// arena backs packets split out of a GRO super-packet, which need their own
-	// headroom because the segments are contiguous on the wire.
-	arena []byte
-	// split holds the resulting per-packet views, headroom included.
-	split [][]byte
-	// single holds the single-element view returned for uncoalesced datagrams
-	// without allocating a [][]byte per packet.
-	single [1][]byte
 }
 
 func newUDPBatchReceiver(conn *net.UDPConn, gro bool, headroom int) *udpBatchReceiver {
@@ -249,11 +305,6 @@ func newUDPBatchReceiver(conn *net.UDPConn, gro bool, headroom int) *udpBatchRec
 		headroom: headroom,
 		msgs:     make([]ipv4.Message, maxUDPRecvBatch),
 		raw:      make([][]byte, maxUDPRecvBatch),
-	}
-	if gro {
-		// A single datagram can hold at most 64 KiB, and splitting it yields at
-		// most 64 KiB of packets plus per-packet headroom.
-		r.arena = make([]byte, 0, maxDatagramSize+maxUDPRecvBatch*(headroom+maxGROSpare))
 	}
 	for i := range r.raw {
 		r.raw[i] = make([]byte, headroom+maxDatagramSize)
@@ -282,80 +333,4 @@ func (r *udpBatchReceiver) readBatch() ([]ipv4.Message, error) {
 		n = 0
 	}
 	return r.msgs[:n], err
-}
-
-// packets returns write-ready buffers for msg i: one per IP packet, starting at
-// the beginning of the backing buffer so the device can place the virtio header
-// in the headroom and then write from offset r.headroom.
-//
-// A datagram that UDP_GRO did not coalesce is one packet and needs no copy. A
-// coalesced datagram is a run of contiguous IP packets with no gaps, so each
-// segment after the first would have its virtio header overwrite the tail of its
-// predecessor; those are copied into the arena to give every packet its own
-// headroom.
-//
-// The arena is only reset by resetArena, so the slices stay valid for the whole
-// batch.
-func (r *udpBatchReceiver) packets(msgs []ipv4.Message, i int) [][]byte {
-	msg := &msgs[i]
-	n := msg.N
-	gso := gsoSizeFromOOB(msg.OOB[:msg.NN])
-	if gso <= 0 || n <= gso {
-		r.single[0] = r.raw[i][:r.headroom+n]
-		return r.single[:]
-	}
-
-	payload := msg.Buffers[0][:n]
-
-	// The TUN device's GRO re-merges the segments of one flow into the first
-	// segment's buffer, appending into its spare capacity. Only the first
-	// segment therefore needs room to grow; giving every segment spare would
-	// copy 64 KiB per packet for no benefit.
-	spare := 0
-	if len(payload) > gso {
-		spare = len(payload) - gso
-	}
-
-	r.split = r.split[:0]
-	for off := 0; off < len(payload); off += gso {
-		end := off + gso
-		if end > len(payload) {
-			end = len(payload)
-		}
-		segLen := end - off
-
-		grow := 0
-		if off == 0 {
-			grow = spare
-		}
-
-		// Extend the arena without zeroing: the copy below overwrites every
-		// byte that is used, so make()'s implicit memclr is pure waste here.
-		start := len(r.arena)
-		need := start + r.headroom + segLen + grow
-		if need > cap(r.arena) {
-			grown := make([]byte, need, need*2)
-			copy(grown, r.arena)
-			r.arena = grown
-		} else {
-			r.arena = r.arena[:need]
-		}
-		copy(r.arena[start+r.headroom:], payload[off:end])
-
-		// The buffer starts at the headroom so the device can write the
-		// virtio header into it and then transmit from offset headroom.
-		// Capacity is capped at this segment's own spare so GRO can never
-		// append across into the next segment.
-		lo := start
-		hi := start + r.headroom + segLen
-		r.split = append(r.split, r.arena[lo:hi:hi+grow])
-	}
-	return r.split
-}
-
-// resetArena releases the previous batch's split buffers. Slices returned by
-// packets become invalid.
-func (r *udpBatchReceiver) resetArena() {
-	r.arena = r.arena[:0]
-	r.split = r.split[:0]
 }

@@ -337,6 +337,63 @@ func TestPlanConfig(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "server with invalid TunnelAddress",
+			config: TunnelConfig{
+				Server:         ":8000",
+				TunnelAddress:  "not-an-ip",
+				TunnelNetwork:  "10.0.0.0/24",
+				AllowedClients: []string{aliceSecret},
+			},
+			wantErr: true,
+		},
+		{
+			name: "server with TunnelAddress outside TunnelNetwork",
+			config: TunnelConfig{
+				Server:         ":8000",
+				TunnelAddress:  "192.168.1.1",
+				TunnelNetwork:  "10.0.0.0/24",
+				AllowedClients: []string{aliceSecret},
+			},
+			wantErr: true,
+		},
+		{
+			name: "server with TunnelAddress on network address",
+			config: TunnelConfig{
+				Server:         ":8000",
+				TunnelAddress:  "10.0.0.0",
+				TunnelNetwork:  "10.0.0.0/24",
+				AllowedClients: []string{aliceSecret},
+			},
+			wantErr: true,
+		},
+		{
+			name: "server with out-of-range port",
+			config: TunnelConfig{
+				Server:         ":99999",
+				TunnelAddress:  "10.0.0.1",
+				TunnelNetwork:  "10.0.0.0/24",
+				AllowedClients: []string{aliceSecret},
+			},
+			wantErr: true,
+		},
+		{
+			name: "client with IPv6 literal",
+			config: TunnelConfig{
+				Server: "[::1]:8000",
+				Secret: aliceSecret,
+			},
+			wantErr: true,
+		},
+		{
+			name: "MTU below IPv4 minimum is refused",
+			config: TunnelConfig{
+				Server: "example.com:8000",
+				Secret: aliceSecret,
+				MTU:    minTunnelMTU - 1,
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {

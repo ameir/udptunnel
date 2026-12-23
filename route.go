@@ -43,6 +43,9 @@ func parseRouteGet(out []byte) (serverRoute, error) {
 			switch fields[i] {
 			case "via":
 				if i+1 < len(fields) {
+					if fields[i+1] == "inet6" {
+						return serverRoute{}, fmt.Errorf("IPv6 nexthop in route is unsupported: %q", line)
+					}
 					r.gateway = fields[i+1]
 					i++
 				}

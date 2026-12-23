@@ -1,0 +1,7 @@
+go test fuzz v1
+[]byte("E00000\x00\x000\x1100000000000000000000")
+byte('\x05')
+uint16(29)
+uint16(456)
+uint16(20)
+uint16(6)

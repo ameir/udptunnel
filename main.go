@@ -54,6 +54,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -61,6 +62,7 @@ import (
 	"path"
 	"runtime/debug"
 	"runtime/pprof"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -250,7 +252,7 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		logger.SetOutput(os.Stderr)
 		closer = func() error { return nil }
 	} else {
-		f, err := os.OpenFile(config.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0664)
+		f, err := os.OpenFile(config.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
 		if err != nil {
 			logger.Fatalf("error opening log file: %v", err)
 		}
@@ -326,9 +328,12 @@ func planConfig(config *TunnelConfig) (configPlan, error) {
 	}
 	// A blank host means ListenPacket binds locally as a server; any host means
 	// the client resolves that endpoint once at startup and sends traffic to it.
-	host, _, err := net.SplitHostPort(config.Server)
+	host, port, err := net.SplitHostPort(config.Server)
 	if err != nil {
 		return configPlan{}, fmt.Errorf("invalid Server address: %v", err)
+	}
+	if p, err := strconv.Atoi(port); err == nil && (p < 0 || p > 65535) {
+		return configPlan{}, fmt.Errorf("invalid Server port %q: must be between 0 and 65535", port)
 	}
 	plan := configPlan{serverMode: host == ""}
 	if plan.serverMode {
@@ -342,6 +347,9 @@ func planConfig(config *TunnelConfig) (configPlan, error) {
 			return configPlan{}, fmt.Errorf("required AllowedClients field must be specified in server mode")
 		}
 	} else {
+		if ip, err := netip.ParseAddr(host); err == nil && !ip.Is4() {
+			return configPlan{}, fmt.Errorf("invalid Server address %q: only IPv4 is supported", host)
+		}
 		if config.Secret == "" {
 			return configPlan{}, fmt.Errorf("required Secret field must be specified in client mode")
 		}
@@ -359,6 +367,9 @@ func planConfig(config *TunnelConfig) (configPlan, error) {
 	if config.MTU < 0 {
 		return configPlan{}, fmt.Errorf("MTU %d is negative; omit it for the default (%d)", config.MTU, defaultTunnelMTU)
 	}
+	if config.MTU > 0 && config.MTU < minTunnelMTU {
+		return configPlan{}, fmt.Errorf("MTU %d is smaller than %d, the minimum IPv4 MTU", config.MTU, minTunnelMTU)
+	}
 	if config.MTU > maxTunnelMTU {
 		return configPlan{}, fmt.Errorf("MTU %d is larger than %d, the largest IP packet that fits in one UDP datagram", config.MTU, maxTunnelMTU)
 	}
@@ -368,9 +379,27 @@ func planConfig(config *TunnelConfig) (configPlan, error) {
 			return configPlan{}, fmt.Errorf("TunnelNetwork must be a valid IPv4 CIDR, such as 10.0.0.0/24")
 		}
 		plan.network = network.Masked()
+		serverIP, err := netip.ParseAddr(config.TunnelAddress)
+		if err != nil || !serverIP.Is4() {
+			return configPlan{}, fmt.Errorf("private tunnel address must be valid IPv4 address")
+		}
+		// The network/broadcast check only applies inside the configured pool
+		// bounds: a pool outside them is rejected above, so there is nothing to
+		// check outside this range.
+		if bits := plan.network.Bits(); bits >= minPoolBits && bits <= maxPoolBits {
+			if !plan.network.Contains(serverIP) {
+				return configPlan{}, fmt.Errorf("server address %s is outside the tunnel network %s", serverIP, plan.network)
+			}
+			if first, last := subnetBounds(plan.network); serverIP.As4() == first || serverIP.As4() == last {
+				return configPlan{}, fmt.Errorf("server address %s is the network or broadcast address of %s", serverIP, plan.network)
+			}
+		}
 	}
 	return plan, nil
 }
+
+// minTunnelMTU is the minimum IPv4 MTU required by RFC 791 and Linux TUN.
+const minTunnelMTU = 68
 
 // defaultHeartbeatInterval is the client heartbeat when the config omits one.
 const defaultHeartbeatInterval = 30 * time.Second
@@ -461,7 +490,12 @@ func main() {
 		// Stopping from a timer means the profile is flushed even when the
 		// process is killed rather than shut down cleanly.
 		if tunn.cpuProfileSeconds > 0 {
-			time.AfterFunc(time.Duration(tunn.cpuProfileSeconds)*time.Second, stopProfile)
+			const maxProfileSeconds = math.MaxInt64 / int64(time.Second)
+			secs := int64(tunn.cpuProfileSeconds)
+			if secs > maxProfileSeconds {
+				secs = maxProfileSeconds
+			}
+			time.AfterFunc(time.Duration(secs)*time.Second, stopProfile)
 		}
 	}
 

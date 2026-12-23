@@ -21,20 +21,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ameir/udptunnel/tun"
 	"github.com/libp2p/go-reuseport"
-	"golang.zx2c4.com/wireguard/tun"
 )
 
-// virtioNetHdrLen is the size of struct virtio_net_hdr. The TUN device uses it
-// to carry offload metadata (GSO type, segment size, checksum offsets) in front
-// of each packet. Our own buffers reserve this much headroom so the library can
-// write the header in place.
-const virtioNetHdrLen = 10
-
-// minTunBatch is the fallback batch size when a device reports one that cannot
-// be used (a non-positive value). Real Linux devices report 128 with virtio
-// headers, or 1 without them.
-const minTunBatch = 1
+// virtioNetHdrLen is the size of struct virtio_net_hdr, which the TUN device
+// keeps in front of every packet. Our receive buffers reserve this much
+// headroom so a packet can be written without being moved.
+const virtioNetHdrLen = tun.HeaderLen
 
 type logger interface {
 	Fatalf(string, ...interface{})
@@ -108,6 +102,9 @@ type tunnel struct {
 	// valid secret is enough to authenticate from any source address, so without
 	// a limit an attacker can drive log volume by re-authenticating in a loop.
 	churn logThrottle
+
+	// replyErrThrottle limits control-plane reply send error logs.
+	replyErrThrottle logThrottle
 
 	log logger
 
@@ -240,11 +237,41 @@ type clientSession struct {
 	secret     string // Secret that authenticated this session
 	tunnelIP   string // Client's private/tunnel IP, as assigned by the server
 	lastActive time.Time
+	heartbeat  authBucket // per-session rate limit for heartbeat refreshes
 
 	// assigned holds the client's assigned tunnel IP as a network-order uint32
 	// so the inbound data path can compare a packet's source address without
 	// taking session.mu. Zero means the client is not registered yet.
 	assigned atomic.Uint32
+}
+
+const (
+	// sessionHeartbeatBurst and sessionHeartbeatRefillWindow cap heartbeat
+	// replies for an already-authenticated (raddr, secret) session. They are
+	// separate from the IP-keyed auth.allow limiter so an off-path spoofed-IP
+	// flood cannot starve a live client into eviction.
+	sessionHeartbeatBurst        = 5
+	sessionHeartbeatRefillWindow = 5 * time.Second
+)
+
+// allowHeartbeatLocked reports whether a heartbeat for this session may be
+// answered now. It must be called with s.mu held.
+func (s *clientSession) allowHeartbeatLocked(now time.Time) bool {
+	if s.heartbeat.last.IsZero() {
+		s.heartbeat.tokens = sessionHeartbeatBurst
+	} else {
+		rate := float64(sessionHeartbeatBurst) / sessionHeartbeatRefillWindow.Seconds()
+		s.heartbeat.tokens += now.Sub(s.heartbeat.last).Seconds() * rate
+		if s.heartbeat.tokens > sessionHeartbeatBurst {
+			s.heartbeat.tokens = sessionHeartbeatBurst
+		}
+	}
+	s.heartbeat.last = now
+	if s.heartbeat.tokens < 1 {
+		return false
+	}
+	s.heartbeat.tokens--
+	return true
 }
 
 type discardLogger struct{}
@@ -300,6 +327,13 @@ func (t *tunnel) run(ctx context.Context) {
 		}
 	}()
 
+	var pinnedServerIP net.IP
+	defer func() {
+		if pinnedServerIP != nil {
+			t.unpinServerRoute(pinnedServerIP)
+		}
+	}()
+
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
@@ -347,27 +381,17 @@ func (t *tunnel) run(ctx context.Context) {
 		mtu = maxTunnelMTU
 	}
 
-	// Create a new tunnel device (requires root privileges).
-	iface, err := tun.CreateTUN(t.tunDevName, mtu)
+	// Create a new tunnel device (requires root privileges). The device is
+	// ours rather than a library's per-packet wrapper, so a GSO super-packet
+	// crosses the kernel boundary in one read or one write.
+	iface, err := tun.Open(t.tunDevName, mtu)
 	if err != nil {
 		t.log.Fatalf("error creating tun device: %v", err)
 	}
-	name, err := iface.Name()
-	if err != nil {
-		t.log.Fatalf("error reading tun device name: %v", err)
-	}
+	name := iface.Name()
 	t.tunDev = name
 	t.log.Printf("created tun device: %v (mtu %d)", name, mtu)
 	defer iface.Close()
-
-	// The device reports up/down/MTU changes on this channel. It must be
-	// drained or the listener goroutine blocks and shutdown stalls.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for range iface.Events() {
-		}
-	}()
 
 	// Setup Linux IP properties. The server knows its address up front and
 	// applies it now. A client learns its address from the server, so its
@@ -472,9 +496,10 @@ func (t *tunnel) run(ctx context.Context) {
 				return
 			}
 			if pinned {
-				// Remove the host route on the way out, so a stale /32 does not
-				// outlive this process and blackhole the server for the next run.
-				defer t.unpinServerRoute(raddr.IP)
+				// Remove the host route after all forwarding goroutines stop,
+				// so a stale /32 does not outlive this process and blackhole
+				// the server for the next run.
+				pinnedServerIP = raddr.IP
 			}
 		}
 
@@ -557,6 +582,7 @@ func (t *tunnel) run(ctx context.Context) {
 					resetTimer(delay)
 				case prefix := <-t.assignCh:
 					ack.replied()
+					t.setAuthNonce("")
 					// The address is applied here because "ip addr add" blocks,
 					// and this goroutine is the only one allowed to block.
 					if !assignmentChanged(assigned, current, prefix) {
@@ -579,6 +605,7 @@ func (t *tunnel) run(ctx context.Context) {
 					// The secret is not in the server's allow-list. Retrying
 					// cannot change that, so fail loudly instead of idling.
 					ack.replied()
+					t.setAuthNonce("")
 					fail("server denied this client: %s", reason)
 					return
 				case <-timer.C:
@@ -602,7 +629,7 @@ func (t *tunnel) run(ctx context.Context) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		t.forwardOutbound(runCtx, iface, udpSender, protocolFilter, mtu)
+		t.forwardOutbound(runCtx, iface, udpSender, protocolFilter)
 	}()
 
 	// Handle inbound traffic: UDP -> TUN.
@@ -615,11 +642,12 @@ func (t *tunnel) run(ctx context.Context) {
 	<-runCtx.Done()
 }
 
-// forwardOutbound reads batches of packets from the TUN device and forwards
-// them over UDP, coalescing same-sized packets for one peer into a single
-// UDP_SEGMENT syscall.
-func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *udpBatchSender, pf *protocolFilter, mtu int) {
-	batch := tunBatchSize(iface)
+// forwardOutbound reads packets and GSO super-packets from the TUN device and
+// forwards them over UDP. A super-packet is rebuilt in the tunnel's wire form,
+// one complete IP packet per segment, and sent as a single UDP_SEGMENT
+// datagram, so nothing is split into per-packet buffers on the way through and
+// singles go out without any copy at all.
+func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.PacketReader, sender *udpBatchSender, pf *protocolFilter) {
 	var serverLocalIP4 [4]byte
 	if t.server {
 		localAddr := t.localAddr()
@@ -630,19 +658,13 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 		copy(serverLocalIP4[:], parsed)
 	}
 
-	// Each buffer holds one packet. The TUN device splits GSO super-packets
-	// into individual packets for us, so a per-packet buffer of MTU bytes is
-	// enough.
-	readBufs := make([][]byte, batch)
-	sizes := make([]int, batch)
-	for i := range readBufs {
-		readBufs[i] = make([]byte, mtu)
-	}
-
-	packets := make([]udpPacket, 0, batch)
+	packets := make([]udpPacket, 0, 4)
 	// pending holds packets that could not be sent, copied into memory we own
-	// because the read buffers are reused by the next Read.
+	// because the read buffer is reused by the next ReadPacket.
 	var pending []udpPacket
+	// builder assembles the wire form of GSO super-packets in one reusable
+	// buffer.
+	var builder tun.Builder
 
 	// One reusable timer serves every backoff below. time.After allocates a
 	// timer per call, which is exactly when the system is already under stress.
@@ -661,6 +683,13 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 		}
 	}
 
+	var writeErrThrottle logThrottle
+	logWriteErr := func(err error) {
+		if !isDone(ctx) && !errors.Is(err, syscall.EINTR) && writeErrThrottle.allow(time.Now(), 5*time.Second) {
+			t.log.Printf("net write error: %v", err)
+		}
+	}
+
 	send := func(pkts []udpPacket) []udpPacket {
 		sent, err := sender.WriteBatch(pkts)
 		if sent > len(pkts) {
@@ -669,8 +698,13 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 		if err == nil {
 			return pkts[sent:]
 		}
-		if !isDone(ctx) && !errors.Is(err, syscall.EINTR) {
-			t.log.Printf("net write error: %v", err)
+		logWriteErr(err)
+		// Only retry transient congestion errors. A permanent error for one
+		// destination (EPERM, ENETUNREACH, EHOSTUNREACH, EMSGSIZE, EINVAL)
+		// would otherwise retry the same packet forever and stall the entire
+		// TUN device for every client in server mode.
+		if !isTransientSendError(err) {
+			return nil
 		}
 		// Copy the unsent tail so it survives the next TUN read.
 		rest := pkts[sent:]
@@ -681,24 +715,54 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 		for i, p := range rest {
 			data := make([]byte, len(p.data))
 			copy(data, p.data)
-			out[i] = udpPacket{data: data, addr: p.addr}
+			out[i] = udpPacket{data: data, addr: p.addr, gso: p.gso}
 		}
 		return out
+	}
+
+	const maxPendingRetries = 20
+	pendingRetries := 0
+
+	// route returns the peer a packet whose IP header is pkt's goes to. Every
+	// segment of a GSO super-packet shares that header.
+	route := func(pkt []byte) (*net.UDPAddr, bool) {
+		if t.server {
+			dstKey := [4]byte(pkt[16:20])
+			if dstKey == serverLocalIP4 {
+				return nil, false
+			}
+			raddrInterface, ok := t.tunnelIPtoClient.Load(dstKey)
+			if !ok {
+				return nil, false
+			}
+			return raddrInterface.(*net.UDPAddr), true
+		}
+		if t.serverUDPAddr == nil {
+			return nil, false
+		}
+		return t.serverUDPAddr, true
 	}
 
 	for {
 		if len(pending) > 0 {
 			pending = send(pending)
 			if len(pending) > 0 {
+				pendingRetries++
+				if pendingRetries >= maxPendingRetries {
+					pending = nil
+					pendingRetries = 0
+					continue
+				}
 				// Back off rather than spinning while the socket is congested.
 				if !wait(50 * time.Millisecond) {
 					return
 				}
 				continue
 			}
+			pendingRetries = 0
 		}
 
-		n, err := iface.Read(readBufs, sizes, 0)
+		hdr, data, err := iface.ReadPacket()
 		if err != nil {
 			if isDone(ctx) {
 				return
@@ -714,32 +778,48 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 		}
 
 		packets = packets[:0]
-		for i := 0; i < n; i++ {
-			pkt := readBufs[i][:sizes[i]]
-			// The same filter guards the inbound path, so a protocol accepted in
-			// one direction cannot be silently dropped in the other.
-			if pf.Filter(pkt) {
+		// The same filter guards the inbound path, so a protocol accepted in
+		// one direction cannot be silently dropped in the other.
+		if pf.Filter(data) {
+			continue
+		}
+		raddr, ok := route(data)
+		if !ok {
+			continue
+		}
+		if hdr.GSOType == tun.GSONone {
+			// A single packet. The kernel leaves the checksum partial when the
+			// packet came from its own checksum offload, so finish it here.
+			if hdr.Flags&tun.FlagNeedsCsum != 0 && !tun.CompleteChecksum(data, hdr) {
 				continue
 			}
-
-			var raddr *net.UDPAddr
-			if t.server {
-				dstKey := [4]byte(pkt[16:20])
-				if dstKey == serverLocalIP4 {
-					continue
-				}
-				raddrInterface, ok := t.tunnelIPtoClient.Load(dstKey)
-				if !ok {
-					continue
-				}
-				raddr = raddrInterface.(*net.UDPAddr)
-			} else {
-				raddr = t.serverUDPAddr
-				if raddr == nil {
-					continue
-				}
+			packets = append(packets, udpPacket{data: data, addr: raddr})
+		} else {
+			built, segSize, ok := builder.Wire(data, hdr)
+			if !ok || segSize <= 0 || segSize > maxGSOBatchBytes {
+				continue
 			}
-			packets = append(packets, udpPacket{data: pkt, addr: raddr})
+			// One UDP datagram carries at most maxGSOBatchBytes and at most
+			// maxUDPGSOSegments segments (the kernel rejects more with EINVAL,
+			// which would look like "GSO unsupported" and disable it for good),
+			// so a large super-packet goes out as two or more.
+			limit := gsoChunkLimit(segSize)
+			for rest := built; len(rest) > 0; {
+				n := len(rest)
+				if n > limit {
+					n = (limit / segSize) * segSize
+				}
+				if n <= 0 {
+					break
+				}
+				gso := segSize
+				if n <= segSize {
+					// A single segment needs no segmentation offload.
+					gso = 0
+				}
+				packets = append(packets, udpPacket{data: rest[:n], addr: raddr, gso: gso})
+				rest = rest[n:]
+			}
 		}
 
 		if len(packets) == 0 {
@@ -751,17 +831,21 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.Device, sender *
 	}
 }
 
-// forwardInbound reads batches of datagrams from the UDP socket and writes them
-// to the TUN device in one call, letting the device coalesce same-flow packets
-// with GRO before it writes to the kernel.
-func (t *tunnel) forwardInbound(ctx context.Context, iface tun.Device, sock *net.UDPConn, pf *protocolFilter) {
-	batch := tunBatchSize(iface)
+// forwardInbound reads datagrams from the UDP socket and writes them to the
+// TUN device. A coalesced (UDP_GRO) datagram is rewritten in place into the
+// GSO super-packet form the device takes and written in one call, so nothing
+// is split into per-packet buffers on the way through and a single packet is
+// written without any copy at all.
+func (t *tunnel) forwardInbound(ctx context.Context, iface tun.PacketWriter, sock *net.UDPConn, pf *protocolFilter) {
 	receiver := newUDPBatchReceiver(sock, t.enableGsoGro, virtioNetHdrLen)
 
-	// writeBufs collects the packet slices handed to one device Write. Each
-	// retains virtioNetHdrLen bytes of capacity in front, which the device uses
-	// to store the virtio header without moving the payload.
-	writeBufs := make([][]byte, 0, batch)
+	// scratch is only used to write out the packets of a coalesced datagram
+	// that is not a TCP or UDP super-packet, which needs a header in front of
+	// each packet.
+	var scratch []byte
+	// gro merges consecutive packets of one TCP flow that arrived as separate
+	// datagrams, so they reach the device as one write per run.
+	var gro tun.GRO
 
 	// One reusable timer serves the two backoffs below; time.After allocates a
 	// timer per call.
@@ -780,11 +864,24 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.Device, sock *net
 		}
 	}
 
+	// gsoChecker lets forwardInbound skip in-place compaction when the device
+	// cannot accept a super-packet's GSO type (e.g. UDP_L4 on pre-6.2 kernels),
+	// keeping buf intact for the per-packet fallback with zero extra copies.
+	gsoChecker, _ := iface.(gsoSupporter)
+
+	// Read and write errors are throttled: a failing socket or a datagram the
+	// device rejects must not turn into a log line per packet.
+	var writeErrThrottle logThrottle
+	var readErrThrottle logThrottle
+	logWrite := func(err error) {
+		if err != nil && !isDone(ctx) && writeErrThrottle.allow(time.Now(), 5*time.Second) {
+			t.log.Printf("tun write error: %v", err)
+		}
+	}
+
 	for {
 		msgs, err := receiver.readBatch()
-		receiver.resetArena()
 
-		writeBufs = writeBufs[:0]
 		for i := range msgs {
 			if msgs[i].N <= 0 {
 				continue
@@ -793,57 +890,52 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.Device, sock *net
 			if !ok || raddr == nil {
 				continue
 			}
-			segments := receiver.packets(msgs, i)
-			// Server-mode IPv4 datagrams: resolve the session (and its
-			// assigned address) once per GRO datagram and reuse it for
-			// every segment, instead of a map lookup per segment. All
-			// segments share this datagram's outer address by
-			// construction. A cached session can outlive an eviction by
-			// at most the remainder of this one datagram, which is safe
-			// under the current invariants (sessions are not mutated in
-			// place except for the atomic assigned address, and a live
-			// session's map entry is not removed while traffic flows).
-			// Control/non-IPv4 datagrams and client mode keep the
-			// existing per-packet path (resolved=false).
-			var sess *clientSession
-			var sessAssigned uint32
-			resolved := false
-			if t.server && len(segments) > 0 {
-				if first := segments[0][virtioNetHdrLen:]; len(first) > 0 && first[0]>>4 == 4 {
-					sess = t.lookupSession(raddr)
-					if sess != nil {
-						sessAssigned = sess.assigned.Load()
-					}
-					resolved = true
-				}
-			}
-			for _, buf := range segments {
-				pkt := buf[virtioNetHdrLen:]
-				if !t.acceptInboundResolved(pkt, raddr, pf, sess, sessAssigned, resolved) {
-					continue
-				}
-				writeBufs = append(writeBufs, buf)
-				if len(writeBufs) == batch {
-					if werr := writeTunPacket(iface, writeBufs); werr != nil && !isDone(ctx) {
-						t.log.Printf("tun write error: %v", werr)
-					}
-					writeBufs = writeBufs[:0]
-				}
-			}
-		}
+			// payload aliases the receive buffer, which starts with
+			// virtioNetHdrLen bytes of headroom for the write below.
+			payload := msgs[i].Buffers[0][:msgs[i].N]
+			gso := gsoSizeFromOOB(msgs[i].OOB[:msgs[i].NN])
 
-		if len(writeBufs) > 0 {
-			if werr := writeTunPacket(iface, writeBufs); werr != nil {
-				if isDone(ctx) {
-					return
-				}
-				t.log.Printf("tun write error: %v", werr)
+			// Server-mode IPv4 datagrams: resolve the session (and its
+			// assigned address) once per datagram and reuse it for every
+			// segment, instead of a map lookup per segment. All segments share
+			// this datagram's outer address by construction. A cached session
+			// can outlive an eviction by at most the remainder of this one
+			// datagram, which is safe under the current invariants (sessions
+			// are not mutated in place except for the atomic assigned address,
+			// and a live session's map entry is not removed while traffic
+			// flows). Control/non-IPv4 datagrams and client mode keep the
+			// existing per-packet path (resolved=false).
+			sess, sessAssigned, resolved := t.inboundSession(payload, raddr)
+			// The first packet is checked here; a super-packet carries no other
+			// headers, and the split fallback below checks each segment itself.
+			if !t.acceptInboundResolved(payload, raddr, pf, sess, sessAssigned, resolved) {
+				continue
 			}
-			writeBufs = writeBufs[:0]
+
+			buf := receiver.raw[i]
+			if gso > 0 {
+				// A coalesced datagram ends any run of single packets, so the
+				// device sees the stream in order.
+				logWrite(gro.Flush(iface))
+				scratch = t.writeCoalescedInbound(iface, pf, buf, receiver.headroom, msgs[i].N, gso, raddr, sess, sessAssigned, resolved, gsoChecker, scratch, logWrite)
+				continue
+			}
+			// A single packet: join the run it continues, or start one. A
+			// rejected packet flushes the run and is retried, then written on
+			// its own straight from its buffer.
+			if gro.Add(buf, receiver.headroom, msgs[i].N) {
+				continue
+			}
+			logWrite(gro.Flush(iface))
+			if gro.Add(buf, receiver.headroom, msgs[i].N) {
+				continue
+			}
+			logWrite(iface.WritePacket(tun.Header{}, buf[:receiver.headroom+msgs[i].N]))
 		}
+		logWrite(gro.Flush(iface))
 
 		if err != nil {
-			if isDone(ctx) {
+			if isDone(ctx) || errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed) {
 				return
 			}
 			// EINTR is a retryable interruption (a signal arrived during the
@@ -852,11 +944,13 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.Device, sock *net
 				continue
 			}
 			if len(msgs) == 0 {
-				t.log.Printf("net read error: %v", err)
+				if readErrThrottle.allow(time.Now(), 5*time.Second) {
+					t.log.Printf("net read error: %v", err)
+				}
 				if !wait(time.Second) {
 					return
 				}
-			} else {
+			} else if readErrThrottle.allow(time.Now(), 5*time.Second) {
 				t.log.Printf("net read error (partial batch): %v", err)
 			}
 			continue
@@ -892,16 +986,6 @@ func authChallengeReply(secret, nonce, token string, supportsPreferred bool, ass
 		msg += "|" + current.Addr().String()
 	}
 	return msg
-}
-
-// tunBatchSize reports how many packets the device accepts per Read/Write call,
-// clamping a nonsensical value to a usable minimum.
-func tunBatchSize(iface tun.Device) int {
-	n := iface.BatchSize()
-	if n < minTunBatch {
-		return minTunBatch
-	}
-	return n
 }
 
 // applyAssignment applies next to the tunnel device, replacing current when
@@ -1057,7 +1141,11 @@ func (t *tunnel) pinServerRoute(ip net.IP) (bool, error) {
 	if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
 		return false, fmt.Errorf("ip %s: %v: %s", strings.Join(args, " "), err, bytes.TrimSpace(out))
 	}
-	t.log.Printf("pinned server route: %s/32 via %s dev %s", ip, sr.gateway, sr.device)
+	if sr.gateway != "" {
+		t.log.Printf("pinned server route: %s/32 via %s dev %s", ip, sr.gateway, sr.device)
+	} else {
+		t.log.Printf("pinned server route: %s/32 dev %s", ip, sr.device)
+	}
 	return !existed, nil
 }
 
@@ -1096,14 +1184,6 @@ func (t *tunnel) tunnelDevice() string {
 		return t.tunDev
 	}
 	return t.tunDevName
-}
-
-// writeTunPacket hands bufs to the device. Each buffer begins virtioNetHdrLen
-// bytes of headroom before its packet data; the device writes the virtio header
-// into that space and then transmits from offset virtioNetHdrLen.
-func writeTunPacket(iface tun.Device, bufs [][]byte) error {
-	_, err := iface.Write(bufs, virtioNetHdrLen)
-	return err
 }
 
 // acceptInbound applies the per-packet inbound rules: control message handling,
@@ -1221,7 +1301,38 @@ func (t *tunnel) lookupSession(raddr *net.UDPAddr) *clientSession {
 //   - A challenge is only sent when a valid secret is presented, so the
 //     reflector amplification is gated behind knowing a secret.
 func (t *tunnel) handleAuthRequest(payload []byte, raddr *net.UDPAddr) {
-	if !t.auth.allow(raddr.AddrPort(), time.Now()) {
+	now := time.Now()
+	// Fast path for heartbeats from an already-authenticated (raddr, secret)
+	// session: use a per-session limiter instead of the IP-keyed auth.allow
+	// bucket so an off-path spoofed-IP flood cannot starve a live client into
+	// eviction. Uses zero allocations on mismatch so spoofed floods stay cheap.
+	if session := t.lookupSession(raddr); session != nil {
+		session.mu.Lock()
+		hbNonce, hbMatch := matchAuthHeartbeat(payload, session.secret)
+		var hbAllowed bool
+		secret := session.secret
+		if hbMatch {
+			hbAllowed = session.allowHeartbeatLocked(now)
+		}
+		session.mu.Unlock()
+		if hbMatch {
+			if !hbAllowed {
+				t.drops.control.Add(1)
+				return
+			}
+			ip, status := t.auth.assignWithPreference(secret, [4]byte{})
+			if status != assignOK {
+				t.drops.denied.Add(1)
+				return
+			}
+			assigned := t.auth.prefix(ip)
+			t.registerAuthenticatedClient(secret, netip.AddrFrom4(ip).String(), raddr)
+			t.reply(raddr, assignPrefix+string(hbNonce)+"|"+assigned.String())
+			return
+		}
+	}
+
+	if !t.auth.allow(raddr.AddrPort(), now) {
 		// Over the per-source budget: drop before parsing, so a flood costs a
 		// map lookup and a token test, not a parse and a reply.
 		t.drops.control.Add(1)
@@ -1282,7 +1393,7 @@ func (t *tunnel) sessionMatches(raddr *net.UDPAddr, secret string) bool {
 
 // reply sends one control-plane datagram, ignoring errors caused by shutdown.
 func (t *tunnel) reply(raddr *net.UDPAddr, msg string) {
-	if _, err := t.replyTo.WriteToUDPAddrPort([]byte(msg), raddr.AddrPort()); err != nil && !isDone(t.ctx) {
+	if _, err := t.replyTo.WriteToUDPAddrPort([]byte(msg), raddr.AddrPort()); err != nil && !isDone(t.ctx) && t.replyErrThrottle.allow(time.Now(), 5*time.Second) {
 		t.log.Printf("error sending control reply to %s: %v", raddr, err)
 	}
 }
@@ -1369,7 +1480,12 @@ func (t *tunnel) registerAuthenticatedClient(secret, clientTunIP string, raddr *
 	}
 
 	if previousTunnelIP != "" && previousTunnelIP != clientTunIP {
-		t.tunnelIPtoClient.Delete(ip4KeyFromString(previousTunnelIP))
+		prevKey := ip4KeyFromString(previousTunnelIP)
+		if current, ok := t.tunnelIPtoClient.Load(prevKey); ok {
+			if currentAddr, ok := current.(*net.UDPAddr); ok && currentAddr.AddrPort() == clientKey {
+				t.tunnelIPtoClient.Delete(prevKey)
+			}
+		}
 	}
 
 	// The newest session for this secret is now the only route to its
@@ -1749,4 +1865,136 @@ func ip4Key(ip net.IP) [4]byte {
 // ip4KeyFromString parses s as an IPv4 address and returns a [4]byte key.
 func ip4KeyFromString(s string) [4]byte {
 	return ip4Key(net.ParseIP(s))
+}
+
+// inboundSession resolves the client session for an inbound datagram in server
+// mode, so the per-packet rules can run without a map lookup per segment. It
+// reports resolved=false outside server mode and for non-IPv4 datagrams, where
+// acceptInboundResolved falls back to looking the session up itself.
+func (t *tunnel) inboundSession(pkt []byte, raddr *net.UDPAddr) (sess *clientSession, assigned uint32, resolved bool) {
+	if !t.server || len(pkt) == 0 || pkt[0]>>4 != 4 {
+		return nil, 0, false
+	}
+	sess = t.lookupSession(raddr)
+	if sess != nil {
+		assigned = sess.assigned.Load()
+	}
+	return sess, assigned, true
+}
+
+// gsoChunkLimit is the largest UDP_SEGMENT datagram payload to send for
+// segSize-byte segments: the kernel's 64 KiB UDP ceiling, or its limit on
+// segments per message, whichever is smaller.
+func gsoChunkLimit(segSize int) int {
+	if m := maxUDPGSOSegments * segSize; m < maxGSOBatchBytes {
+		return m
+	}
+	return maxGSOBatchBytes
+}
+
+// gsoSupporter is optionally implemented by tun.PacketWriter devices (such as
+// *tun.Device) that know ahead of time which virtio GSO types they accept. A
+// device that reports support for a type must not later return
+// tun.ErrUnsupportedGSO for it: the in-place compaction path relies on that
+// (the fall-back-to-scratch path is for writers that do not implement
+// gsoSupporter at all).
+type gsoSupporter interface {
+	SupportsGSO(gsoType uint8) bool
+}
+
+// writeCoalescedInbound writes a UDP_GRO-coalesced datagram (buf[headroom:headroom+msgLen])
+// to iface, compacting it into a single GSO super-packet when possible and
+// otherwise checking and writing each wire segment individually.
+//
+// In-place compaction only runs when gsoChecker confirms support for the
+// datagram's GSO type; otherwise compaction runs on scratch so buf remains
+// intact if WritePacket returns tun.ErrUnsupportedGSO.
+func (t *tunnel) writeCoalescedInbound(
+	iface tun.PacketWriter,
+	pf *protocolFilter,
+	buf []byte,
+	headroom, msgLen, gso int,
+	raddr *net.UDPAddr,
+	sess *clientSession,
+	sessAssigned uint32,
+	resolved bool,
+	gsoChecker gsoSupporter,
+	scratch []byte,
+	logWrite func(error),
+) []byte {
+	payload := buf[headroom : headroom+msgLen]
+	var targetGSO uint8
+	if len(payload) >= 10 {
+		switch payload[9] {
+		case tcp:
+			targetGSO = tun.GSOTCPv4
+		case udp:
+			targetGSO = tun.GSOUDPv4
+		}
+	}
+
+	if targetGSO != 0 {
+		if gsoChecker != nil {
+			// Known support from the device: compact in place on the fast path
+			// (zero copy, zero alloc) when supported, or skip straight to the
+			// per-packet loop without mutating buf when unsupported.
+			if gsoChecker.SupportsGSO(targetGSO) {
+				if hdr, n, ok := tun.CompactSuperPacket(buf, headroom, msgLen, gso); ok {
+					logWrite(iface.WritePacket(hdr, buf[:n]))
+					return scratch
+				}
+			}
+		} else {
+			// Device does not advertise GSO capabilities up front, so compact
+			// into scratch to keep buf untouched if WritePacket returns
+			// ErrUnsupportedGSO.
+			need := headroom + msgLen
+			if cap(scratch) < need {
+				scratch = make([]byte, need)
+			}
+			work := scratch[:need]
+			copy(work[headroom:], payload)
+			if hdr, n, ok := tun.CompactSuperPacket(work, headroom, msgLen, gso); ok {
+				err := iface.WritePacket(hdr, work[:n])
+				if !errors.Is(err, tun.ErrUnsupportedGSO) {
+					logWrite(err)
+					return scratch
+				}
+			}
+		}
+	}
+
+	// Not a shape (or offload) the device can take as a super-packet: write
+	// each original wire segment on its own from buf, which is untouched here
+	// because compaction either ran on scratch or was skipped. Each segment has
+	// its own header, so every segment is checked in its own right.
+	for off := 0; off < msgLen; off += gso {
+		end := off + gso
+		if end > msgLen {
+			end = msgLen
+		}
+		pkt := buf[headroom+off : headroom+end]
+		if off > 0 {
+			sess, sessAssigned, resolved = t.inboundSession(pkt, raddr)
+			if !t.acceptInboundResolved(pkt, raddr, pf, sess, sessAssigned, resolved) {
+				continue
+			}
+		}
+		if cap(scratch) < virtioNetHdrLen+len(pkt) {
+			scratch = make([]byte, virtioNetHdrLen+len(pkt))
+		}
+		dst := scratch[:virtioNetHdrLen+len(pkt)]
+		copy(dst[virtioNetHdrLen:], pkt)
+		logWrite(iface.WritePacket(tun.Header{}, dst))
+	}
+	return scratch
+}
+
+// isTransientSendError reports whether a sendmmsg error represents temporary
+// congestion worth retrying rather than a permanent failure for a destination.
+func isTransientSendError(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EWOULDBLOCK) ||
+		errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.EINTR)
 }

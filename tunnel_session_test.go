@@ -5,9 +5,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -911,5 +913,127 @@ func TestChallengeTokenMarker(t *testing.T) {
 	bad[len(bad)-1] ^= 0xff
 	if tun.auth.verifyChallenge(aliceSecret, addrA, string(bad), now.Add(time.Second)) {
 		t.Fatal("tampered challenge token was accepted")
+	}
+}
+
+func TestAuthRateLimiterHardCap(t *testing.T) {
+	tun := newTestServerTunnel(t, aliceSecret)
+	now := time.Unix(1700000000, 0)
+	for i := 0; i < maxAuthBuckets; i++ {
+		ip := netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)})
+		if !tun.auth.allow(netip.AddrPortFrom(ip, 1000), now) {
+			t.Fatalf("bucket %d below cap was rejected", i)
+		}
+	}
+	if len(tun.auth.authLimit) != maxAuthBuckets {
+		t.Fatalf("authLimit len = %d, want %d", len(tun.auth.authLimit), maxAuthBuckets)
+	}
+	// New sources past the cap are rejected without growing the map.
+	extra := netip.MustParseAddrPort("203.0.113.250:1000")
+	if tun.auth.allow(extra, now) {
+		t.Fatal("source past maxAuthBuckets was allowed")
+	}
+	if len(tun.auth.authLimit) != maxAuthBuckets {
+		t.Fatalf("authLimit grew past cap: %d > %d", len(tun.auth.authLimit), maxAuthBuckets)
+	}
+	// After the refill window + sweep cooldown, expired entries are evicted.
+	if !tun.auth.allow(extra, now.Add(authRefillWindow+authSweepCooldown+time.Second)) {
+		t.Fatal("new source rejected after expired buckets became sweepable")
+	}
+}
+
+func TestHeartbeatExemptFromSpoofedIPFlood(t *testing.T) {
+	tun, peerA, addrA := newAuthHandshakeTunnel(t, aliceSecret)
+	prefix := restartChallengeExchange(t, tun, peerA, addrA, aliceSecret, "n1", "")
+	if prefix.String() != "10.0.0.2/24" {
+		t.Fatalf("assigned %s, want 10.0.0.2/24", prefix)
+	}
+	// Exhaust addrA's IP-keyed auth.allow bucket with bogus auth| messages.
+	for i := 0; i < authBurst+10; i++ {
+		tun.handleAuthRequest([]byte("auth|bogus:pass|n"), addrA)
+	}
+	// Alice's legitimate heartbeat from addrA still succeeds via the session path.
+	tun.handleAuthRequest([]byte("auth|"+aliceSecret+"|hb1"), addrA)
+	nonce, gotPrefix, ok := parseAssignMessage(readAuthHandshakeReply(t, peerA))
+	if !ok || nonce != "hb1" || gotPrefix != prefix {
+		t.Fatalf("heartbeat starved by spoofed-IP flood: ok=%v nonce=%q prefix=%v", ok, nonce, gotPrefix)
+	}
+	// Repeated heartbeat floods for the same session are still bounded.
+	for i := 0; i < sessionHeartbeatBurst+10; i++ {
+		tun.handleAuthRequest([]byte("auth|"+aliceSecret+"|hb"), addrA)
+	}
+	got := 0
+	_ = peerA.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	for {
+		if _, _, err := peerA.ReadFromUDP(make([]byte, 512)); err != nil {
+			break
+		}
+		got++
+	}
+	if got > sessionHeartbeatBurst {
+		t.Fatalf("heartbeat flood received %d replies, want at most %d", got, sessionHeartbeatBurst)
+	}
+}
+
+func TestParseAuthMessageAndSecretLengthCaps(t *testing.T) {
+	longSecret := strings.Repeat("a", maxAuthSecretLen) + ":b"
+	if _, err := validateSecret(longSecret); err == nil {
+		t.Fatal("validateSecret accepted secret exceeding maxAuthSecretLen")
+	}
+	if _, _, _, _, ok := parseAuthMessage([]byte("auth|" + longSecret + "|n1")); ok {
+		t.Fatal("parseAuthMessage accepted secret exceeding maxAuthSecretLen")
+	}
+	longNonce := strings.Repeat("n", maxAuthNonceLen+1)
+	if _, _, _, _, ok := parseAuthMessage([]byte("auth|" + aliceSecret + "|" + longNonce)); ok {
+		t.Fatal("parseAuthMessage accepted nonce exceeding maxAuthNonceLen")
+	}
+	if _, _, ok := parseChallengeMessage([]byte("challenge|" + longNonce + "|tok")); ok {
+		t.Fatal("parseChallengeMessage accepted nonce exceeding maxAuthNonceLen")
+	}
+	longTok := strings.Repeat("t", maxAuthTokenLen+1)
+	if _, _, _, _, ok := parseAuthMessage([]byte("auth|" + aliceSecret + "|n1|" + longTok)); ok {
+		t.Fatal("parseAuthMessage accepted token exceeding maxAuthTokenLen")
+	}
+
+	// End-to-end: valid secret with oversized nonce gets no reflected reply.
+	tun, peer, addr := newAuthHandshakeTunnel(t, aliceSecret)
+	tun.handleAuthRequest([]byte("auth|"+aliceSecret+"|"+strings.Repeat("x", 60000)), addr)
+	_ = peer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, _, err := peer.ReadFromUDP(make([]byte, 1<<16)); err == nil {
+		t.Fatalf("oversized nonce got a %d-byte reflected reply", n)
+	}
+}
+
+// TestMatchAuthHeartbeatMalformedPayload pins the rules the heartbeat fast
+// path relies on: exactly two fields, the session's own secret, and a
+// bounded nonce free of field separators.
+func TestMatchAuthHeartbeatMalformedPayload(t *testing.T) {
+	const secret = "bench:bench"
+	cases := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"heartbeat", "auth|" + secret + "|nonce", true},
+		{"wrong secret", "auth|other:pass|nonce", false},
+		{"secret prefix of a longer secret", "auth|" + secret + "x|nonce", false},
+		{"three fields", "auth|" + secret + "|nonce|extra", false},
+		{"empty nonce", "auth|" + secret + "|", false},
+		{"no separator", "auth|" + secret + "nonce", false},
+		{"nonce too long", "auth|" + secret + "|" + string(bytes.Repeat([]byte{'a'}, maxAuthNonceLen+1)), false},
+		{"nonce at cap", "auth|" + secret + "|" + string(bytes.Repeat([]byte{'a'}, maxAuthNonceLen)), true},
+		{"not an auth message", "challenge|" + secret + "|nonce", false},
+		{"empty payload", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			nonce, ok := matchAuthHeartbeat([]byte(tc.payload), secret)
+			if ok != tc.want {
+				t.Fatalf("matchAuthHeartbeat(%q) ok = %v, want %v", tc.payload, ok, tc.want)
+			}
+			if ok && len(nonce) == 0 {
+				t.Fatal("accepted heartbeat returned an empty nonce")
+			}
+		})
 	}
 }

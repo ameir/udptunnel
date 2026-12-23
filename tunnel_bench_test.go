@@ -5,8 +5,6 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
-
-	"golang.org/x/net/ipv4"
 )
 
 // benchTunnel builds a server tunnel with one authenticated client, which is
@@ -161,50 +159,6 @@ func BenchmarkWriteBatch(b *testing.B) {
 			})
 		}
 	}
-}
-
-// BenchmarkReceiverPackets measures splitting (or passing through) one
-// received datagram into write-ready TUN buffers.
-func BenchmarkReceiverPackets(b *testing.B) {
-	r := &udpBatchReceiver{
-		headroom: virtioNetHdrLen,
-		arena:    make([]byte, 0, maxDatagramSize),
-		raw:      make([][]byte, maxUDPRecvBatch),
-		split:    make([][]byte, 0, maxUDPRecvBatch),
-	}
-	const seg = 1420
-	raw := make([]byte, virtioNetHdrLen+seg)
-	raw[virtioNetHdrLen] = 0x45
-	r.raw[0] = raw
-	single := []ipv4.Message{{
-		Buffers: [][]byte{raw[virtioNetHdrLen:]},
-		N:       seg,
-		Addr:    &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 9000},
-	}}
-
-	b.Run("Single", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			if got := r.packets(single, 0); len(got) != 1 {
-				b.Fatal("want 1 packet")
-			}
-		}
-	})
-	b.Run("GROSplit4", func(b *testing.B) {
-		msg, backing := buildGROMessage(seg, 4, virtioNetHdrLen)
-		r.raw[1] = backing[0]
-		msgs := []ipv4.Message{msg}
-		b.ReportAllocs()
-		b.SetBytes(int64(seg * 4))
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			r.resetArena()
-			if got := r.packets(msgs, 0); len(got) != 4 {
-				b.Fatalf("want 4 packets, got %d", len(got))
-			}
-		}
-	})
 }
 
 // BenchmarkFilter measures the protocol allow-list on the hot path.

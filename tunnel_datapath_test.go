@@ -6,96 +6,100 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/tun"
+	"github.com/ameir/udptunnel/tun"
 )
 
-// fakeTUN is an in-memory tun.Device. It lets a test drive the forwarding
-// goroutines without root, a real TUN device, or a network namespace.
+type fakeTunPacket struct {
+	hdr  tun.Header
+	data []byte
+}
+
+// fakeTUN is an in-memory stand-in for the tun package's device. It lets a
+// test drive the forwarding goroutines without root, a real TUN device, or a
+// network namespace. Packets are queued and recorded without a virtio header,
+// since a fake cannot offload; the write path's header space is still checked.
 type fakeTUN struct {
 	mu       sync.Mutex
-	in       [][]byte       // queued packets for Read to hand out
-	written  [][]byte       // payloads handed to Write (virtio header stripped)
-	readErr  error          // returned by Read once the queue is empty, if set
-	writeErr error          // returned by Write, if set
-	batch    int            // BatchSize
-	events   chan tun.Event // closed by Close
+	in       []fakeTunPacket // queued packets for ReadPacket to hand out
+	written  [][]byte        // payloads handed to WritePacket (virtio header stripped)
+	headers  []tun.Header
+	readErr  error // returned by ReadPacket once the queue is empty, if set
+	writeErr error // returned by WritePacket, if set
 	closed   chan struct{}
 	closeOne sync.Once
 }
 
-func newFakeTUN(batch int) *fakeTUN {
-	return &fakeTUN{
-		batch:  batch,
-		events: make(chan tun.Event),
-		closed: make(chan struct{}),
-	}
+func newFakeTUN() *fakeTUN {
+	return &fakeTUN{closed: make(chan struct{})}
 }
 
-func (f *fakeTUN) File() *os.File { return nil }
-
-func (f *fakeTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+func (f *fakeTUN) ReadPacket() (tun.Header, []byte, error) {
 	for {
 		f.mu.Lock()
-		if len(f.in) > 0 && len(f.in) <= len(bufs) {
-			n := len(f.in)
-			for i := 0; i < n; i++ {
-				copy(bufs[i][offset:], f.in[i])
-				sizes[i] = len(f.in[i])
-			}
-			f.in = nil
+		if len(f.in) > 0 {
+			pkt := f.in[0]
+			f.in = f.in[1:]
 			f.mu.Unlock()
-			return n, nil
+			return pkt.hdr, pkt.data, nil
 		}
 		err := f.readErr
 		f.mu.Unlock()
 		if err != nil {
-			return 0, err
+			return tun.Header{}, nil, err
 		}
 		// Block briefly rather than spinning until either data arrives, the
 		// device is closed, or the test times out.
 		select {
 		case <-f.closed:
-			return 0, os.ErrClosed
+			return tun.Header{}, nil, os.ErrClosed
 		case <-time.After(time.Millisecond):
 		}
 	}
 }
 
-func (f *fakeTUN) Write(bufs [][]byte, offset int) (int, error) {
+func (f *fakeTUN) WritePacket(hdr tun.Header, buf []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.writeErr != nil {
-		return 0, f.writeErr
+		return f.writeErr
 	}
-	for _, b := range bufs {
-		f.written = append(f.written, append([]byte(nil), b[offset:]...))
+	if len(buf) < tun.HeaderLen {
+		return errors.New("write buffer shorter than the virtio header")
 	}
-	return len(bufs), nil
+	f.written = append(f.written, append([]byte(nil), buf[tun.HeaderLen:]...))
+	f.headers = append(f.headers, hdr)
+	return nil
 }
 
-func (f *fakeTUN) MTU() (int, error)        { return 1420, nil }
-func (f *fakeTUN) Name() (string, error)    { return "faketun0", nil }
-func (f *fakeTUN) Events() <-chan tun.Event { return f.events }
-func (f *fakeTUN) BatchSize() int           { return f.batch }
+func (f *fakeTUN) Name() string { return "faketun0" }
 
 func (f *fakeTUN) Close() error {
 	f.closeOne.Do(func() {
 		close(f.closed)
-		close(f.events)
 	})
 	return nil
 }
 
 func (f *fakeTUN) queue(pkts ...[]byte) {
 	f.mu.Lock()
-	f.in = append(f.in, pkts...)
+	for _, p := range pkts {
+		f.in = append(f.in, fakeTunPacket{data: p})
+	}
+	f.mu.Unlock()
+}
+
+func (f *fakeTUN) queueWithHeader(hdr tun.Header, data []byte) {
+	f.mu.Lock()
+	f.in = append(f.in, fakeTunPacket{hdr: hdr, data: data})
 	f.mu.Unlock()
 }
 
@@ -122,18 +126,6 @@ func (f *fakeTUN) waitForPackets(t *testing.T, n int) [][]byte {
 	}
 }
 
-func TestTunBatchSizeClampsNonPositive(t *testing.T) {
-	if got := tunBatchSize(newFakeTUN(0)); got != minTunBatch {
-		t.Fatalf("tunBatchSize(batch=0) = %d, want %d", got, minTunBatch)
-	}
-	if got := tunBatchSize(newFakeTUN(-3)); got != minTunBatch {
-		t.Fatalf("tunBatchSize(batch=-3) = %d, want %d", got, minTunBatch)
-	}
-	if got := tunBatchSize(newFakeTUN(128)); got != 128 {
-		t.Fatalf("tunBatchSize(batch=128) = %d, want 128", got)
-	}
-}
-
 // TestForwardOutboundSendsToClient drives the TUN -> UDP path in server mode:
 // a packet read from the device is sent to the UDP address registered for its
 // destination tunnel IP.
@@ -156,7 +148,7 @@ func TestForwardOutboundSendsToClient(t *testing.T) {
 	defer sock.Close()
 	sender := newUDPBatchSender(sock, true)
 
-	dev := newFakeTUN(8)
+	dev := newFakeTUN()
 	defer dev.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -166,7 +158,7 @@ func TestForwardOutboundSendsToClient(t *testing.T) {
 	pkt := ipv4UDP([4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 2})
 	dev.queue(pkt)
 
-	go tun.forwardOutbound(ctx, dev, sender, newProtocolFilter(), 1420)
+	go tun.forwardOutbound(ctx, dev, sender, newProtocolFilter())
 
 	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
@@ -184,31 +176,213 @@ func TestForwardOutboundSendsToClient(t *testing.T) {
 // TestForwardOutboundDropsUnknownDestination verifies the server routes by
 // destination tunnel IP and drops a packet whose destination has no session.
 func TestForwardOutboundDropsUnknownDestination(t *testing.T) {
-	tun := newTestServerTunnel(t, aliceSecret)
+	bobPeer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP bob: %v", err)
+	}
+	defer bobPeer.Close()
+
+	tun := newTestServerTunnel(t, bobSecret)
 	tun.log = discardLogger{}
+	tun.registerAuthenticatedClient(bobSecret, "10.0.0.3", bobPeer.LocalAddr().(*net.UDPAddr))
+
 	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatalf("ListenUDP: %v", err)
 	}
 	defer sock.Close()
 
-	dev := newFakeTUN(8)
+	dev := newFakeTUN()
 	defer dev.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Destination 10.0.0.9 has no registered client.
-	dev.queue(ipv4UDP([4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 9}))
-	go tun.forwardOutbound(ctx, dev, newUDPBatchSender(sock, false), newProtocolFilter(), 1420)
+	// Queue a packet for unknown destination 10.0.0.9, followed by a valid
+	// packet for bob (10.0.0.3). Bob must receive ONLY its own packet.
+	unknown := ipv4UDP([4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 9})
+	forBob := ipv4UDP([4]byte{10, 0, 0, 1}, [4]byte{10, 0, 0, 3})
+	dev.queue(unknown, forBob)
+	go tun.forwardOutbound(ctx, dev, newUDPBatchSender(sock, false), newProtocolFilter())
 
-	// Give the goroutine a chance to run, then confirm no packet was sent.
-	time.Sleep(50 * time.Millisecond)
-	if err := sock.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+	if err := bobPeer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := sock.ReadFromUDP(make([]byte, 1<<16)); err == nil {
-		t.Fatal("packet for an unknown destination was forwarded")
+	buf := make([]byte, 1<<16)
+	n, _, err := bobPeer.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("bob did not receive its control packet: %v", err)
 	}
+	if got := buf[:n]; !bytesEqual(got, forBob) {
+		t.Fatalf("bob received %x (unknown destination leaked?), want %x", got, forBob)
+	}
+}
+
+func TestForwardOutboundGSOSuperPacketAndOversizedSeg(t *testing.T) {
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP peer: %v", err)
+	}
+	defer peer.Close()
+
+	tn := newTestServerTunnel(t, aliceSecret)
+	tn.log = discardLogger{}
+	tn.registerAuthenticatedClient(aliceSecret, "10.0.0.2", peer.LocalAddr().(*net.UDPAddr))
+
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP sender: %v", err)
+	}
+	defer sock.Close()
+
+	dev := newFakeTUN()
+	defer dev.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Oversized super-packet (hdrLen + gsoSize == 65535 > maxGSOBatchBytes)
+	// must be dropped without hanging in forwardOutbound's chunking loop.
+	oversized := make([]byte, 40+65495)
+	oversized[0] = 0x45
+	oversized[9] = tcp
+	copy(oversized[12:16], []byte{10, 0, 0, 1})
+	copy(oversized[16:20], []byte{10, 0, 0, 2})
+	oversized[32] = 5 << 4
+	dev.queueWithHeader(tun.Header{
+		Flags:      tun.FlagNeedsCsum,
+		GSOType:    tun.GSOTCPv4,
+		HdrLen:     40,
+		GSOSize:    65495,
+		CsumStart:  20,
+		CsumOffset: 16,
+	}, oversized)
+
+	// Followed by a valid 2-segment TCP super-packet.
+	const segPay = 1000
+	sup := make([]byte, 40+2*segPay)
+	sup[0] = 0x45
+	binary.BigEndian.PutUint16(sup[2:4], uint16(len(sup)))
+	sup[8] = 64
+	sup[9] = tcp
+	copy(sup[12:16], []byte{10, 0, 0, 1})
+	copy(sup[16:20], []byte{10, 0, 0, 2})
+	binary.BigEndian.PutUint16(sup[20:22], 1234)
+	binary.BigEndian.PutUint16(sup[22:24], 80)
+	binary.BigEndian.PutUint32(sup[24:28], 100)
+	sup[32] = 5 << 4
+	sup[33] = 0x10
+	dev.queueWithHeader(tun.Header{
+		Flags:      tun.FlagNeedsCsum,
+		GSOType:    tun.GSOTCPv4,
+		HdrLen:     40,
+		GSOSize:    segPay,
+		CsumStart:  20,
+		CsumOffset: 16,
+	}, sup)
+
+	go tn.forwardOutbound(ctx, dev, newUDPBatchSender(sock, true), newProtocolFilter())
+
+	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1<<16)
+	for i := 0; i < 2; i++ {
+		n, _, err := peer.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("segment %d missing: %v", i, err)
+		}
+		if n != 40+segPay {
+			t.Fatalf("segment %d len = %d, want %d", i, n, 40+segPay)
+		}
+	}
+}
+
+func TestIsTransientSendError(t *testing.T) {
+	for _, err := range []error{syscall.EAGAIN, syscall.EWOULDBLOCK, syscall.ENOBUFS, syscall.EINTR} {
+		if !isTransientSendError(err) {
+			t.Errorf("isTransientSendError(%v) = false, want true", err)
+		}
+	}
+	for _, err := range []error{syscall.EPERM, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EMSGSIZE, syscall.EINVAL, net.ErrClosed} {
+		if isTransientSendError(err) {
+			t.Errorf("isTransientSendError(%v) = true, want false", err)
+		}
+	}
+}
+
+func TestForwardInboundMergesConsecutiveTCPPackets(t *testing.T) {
+	srv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP server: %v", err)
+	}
+	defer srv.Close()
+	own, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP own: %v", err)
+	}
+
+	tn := &tunnel{log: discardLogger{}}
+	tn.setServerAddr(srv.LocalAddr().(*net.UDPAddr))
+	dev := newFakeTUN()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tn.forwardInbound(ctx, dev, own, newProtocolFilter())
+	}()
+
+	mkTCP := func(seq uint32, payLen int, flags byte) []byte {
+		pkt := make([]byte, 40+payLen)
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[8] = 64
+		pkt[9] = tcp
+		copy(pkt[12:16], []byte{10, 0, 0, 1})
+		copy(pkt[16:20], []byte{10, 0, 0, 2})
+		binary.BigEndian.PutUint16(pkt[20:22], 80)
+		binary.BigEndian.PutUint16(pkt[22:24], 1234)
+		binary.BigEndian.PutUint32(pkt[24:28], seq)
+		pkt[32] = 5 << 4
+		pkt[33] = flags
+		return pkt
+	}
+	p1 := mkTCP(1000, 100, 0x10) // ACK
+	p2 := mkTCP(1100, 100, 0x18) // PSH|ACK
+	if _, err := srv.WriteToUDP(p1, own.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.WriteToUDP(p2, own.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	// Either merged into 1 super-packet (240 B) or written as 2 singles if
+	// scheduled across separate readBatch calls; verify all payload bytes arrive.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		dev.mu.Lock()
+		total := 0
+		for _, w := range dev.written {
+			total += len(w) - 40
+		}
+		dev.mu.Unlock()
+		if total >= 200 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for TCP payload, got %d bytes", total)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Closing the socket must cause forwardInbound to return even when ctx is
+	// not canceled (net.ErrClosed check).
+	own.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("forwardInbound did not exit after socket close")
+	}
+	dev.Close()
 }
 
 // TestForwardInboundWritesToTUN drives the UDP -> TUN path in client mode: a
@@ -229,7 +403,7 @@ func TestForwardInboundWritesToTUN(t *testing.T) {
 	tun := &tunnel{log: discardLogger{}}
 	tun.setServerAddr(srv.LocalAddr().(*net.UDPAddr))
 
-	dev := newFakeTUN(8)
+	dev := newFakeTUN()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go tun.forwardInbound(ctx, dev, own, newProtocolFilter())
@@ -279,7 +453,7 @@ func TestForwardInboundContinuesAfterWriteError(t *testing.T) {
 
 	tun := &tunnel{log: discardLogger{}}
 	tun.setServerAddr(srv.LocalAddr().(*net.UDPAddr))
-	dev := newFakeTUN(8)
+	dev := newFakeTUN()
 	dev.writeErr = errors.New("boom")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -307,6 +481,156 @@ func TestForwardInboundContinuesAfterWriteError(t *testing.T) {
 
 	own.Close()
 	dev.Close()
+}
+
+type noUSOWriter struct {
+	fakeTUN
+	rejectType uint8 // if 0, rejects any GSOType != GSONone
+}
+
+func (w *noUSOWriter) WritePacket(hdr tun.Header, buf []byte) error {
+	if hdr.GSOType != tun.GSONone && (w.rejectType == 0 || hdr.GSOType == w.rejectType) {
+		return tun.ErrUnsupportedGSO
+	}
+	return w.fakeTUN.WritePacket(hdr, buf)
+}
+
+type gsoCapWriter struct {
+	noUSOWriter
+	noUDP       bool
+	sawGSOWrite bool
+}
+
+func (w *gsoCapWriter) SupportsGSO(gsoType uint8) bool {
+	if w.noUDP && gsoType == tun.GSOUDPv4 {
+		return false
+	}
+	return true
+}
+
+func (w *gsoCapWriter) WritePacket(hdr tun.Header, buf []byte) error {
+	if hdr.GSOType != tun.GSONone {
+		w.sawGSOWrite = true
+	}
+	return w.noUSOWriter.WritePacket(hdr, buf)
+}
+
+// TestForwardInboundCoalescedErrUnsupportedGSOFallback verifies that when a
+// device cannot accept a GSO super-packet (returning tun.ErrUnsupportedGSO or
+// reporting SupportsGSO == false), the fallback loop emits segments that are
+// byte-identical to the original wire packets (not re-indexed over an in-place
+// compacted buffer).
+func TestForwardInboundCoalescedErrUnsupportedGSOFallback(t *testing.T) {
+	buildSegments := func(proto uint8, segPay, nSeg, shortLast int) ([]byte, int, [][]byte) {
+		var hdr tun.Header
+		var sup []byte
+		if proto == tcp {
+			hdrLen := 40
+			sup = make([]byte, hdrLen+segPay*nSeg-shortLast)
+			sup[0] = 0x45
+			binary.BigEndian.PutUint16(sup[2:4], uint16(len(sup)))
+			sup[8] = 64
+			sup[9] = tcp
+			copy(sup[12:16], []byte{10, 0, 0, 1})
+			copy(sup[16:20], []byte{10, 0, 0, 2})
+			binary.BigEndian.PutUint16(sup[20:22], 80)
+			binary.BigEndian.PutUint16(sup[22:24], 1234)
+			binary.BigEndian.PutUint32(sup[24:28], 0x2000)
+			sup[32] = 5 << 4
+			sup[33] = 0x18 // PSH|ACK
+			for i := hdrLen; i < len(sup); i++ {
+				sup[i] = byte(i * 3)
+			}
+			hdr = tun.Header{Flags: tun.FlagNeedsCsum, GSOType: tun.GSOTCPv4, HdrLen: uint16(hdrLen), GSOSize: uint16(segPay), CsumStart: 20, CsumOffset: 16}
+		} else {
+			hdrLen := 28
+			sup = make([]byte, hdrLen+segPay*nSeg-shortLast)
+			sup[0] = 0x45
+			binary.BigEndian.PutUint16(sup[2:4], uint16(len(sup)))
+			sup[8] = 64
+			sup[9] = udp
+			copy(sup[12:16], []byte{10, 0, 0, 1})
+			copy(sup[16:20], []byte{10, 0, 0, 2})
+			binary.BigEndian.PutUint16(sup[20:22], 4000)
+			binary.BigEndian.PutUint16(sup[22:24], 5000)
+			binary.BigEndian.PutUint16(sup[24:26], uint16(len(sup)-20))
+			for i := hdrLen; i < len(sup); i++ {
+				sup[i] = byte(i * 7)
+			}
+			hdr = tun.Header{Flags: tun.FlagNeedsCsum, GSOType: tun.GSOUDPv4, HdrLen: uint16(hdrLen), GSOSize: uint16(segPay), CsumStart: 20, CsumOffset: 6}
+		}
+		var b tun.Builder
+		wire, segSize, ok := b.Wire(sup, hdr)
+		if !ok {
+			t.Fatalf("Builder.Wire failed for proto %d", proto)
+		}
+		var want [][]byte
+		for off := 0; off < len(wire); off += segSize {
+			end := off + segSize
+			if end > len(wire) {
+				end = len(wire)
+			}
+			want = append(want, append([]byte(nil), wire[off:end]...))
+		}
+		return append([]byte(nil), wire...), segSize, want
+	}
+
+	server := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 5), Port: 8000}
+	tn := &tunnel{log: discardLogger{}}
+	tn.setServerAddr(server)
+	pf := newProtocolFilter()
+
+	for _, tc := range []struct {
+		name      string
+		proto     uint8
+		shortLast int
+		useCap    bool
+	}{
+		{"tcp fallback without SupportsGSO", tcp, 250, false},
+		{"udp fallback without SupportsGSO", udp, 250, false},
+		{"udp pre-check skip with SupportsGSO(false)", udp, 250, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, segSize, want := buildSegments(tc.proto, 1000, 3, tc.shortLast)
+			buf := make([]byte, virtioNetHdrLen+len(wire))
+			copy(buf[virtioNetHdrLen:], wire)
+
+			var got [][]byte
+			if tc.useCap {
+				dev := &gsoCapWriter{noUDP: true}
+				dev.rejectType = tun.GSOUDPv4
+				tn.writeCoalescedInbound(dev, pf, buf, virtioNetHdrLen, len(wire), segSize, server, nil, 0, false, dev, nil, func(err error) {
+					if err != nil {
+						t.Fatalf("unexpected write error: %v", err)
+					}
+				})
+				if dev.sawGSOWrite {
+					t.Fatal("WritePacket was called with unsupported GSOUDPv4 despite SupportsGSO == false")
+				}
+				got = dev.writtenPackets()
+			} else {
+				dev := &noUSOWriter{}
+				tn.writeCoalescedInbound(dev, pf, buf, virtioNetHdrLen, len(wire), segSize, server, nil, 0, false, nil, nil, func(err error) {
+					if err != nil {
+						t.Fatalf("unexpected write error: %v", err)
+					}
+				})
+				got = dev.writtenPackets()
+			}
+
+			if len(got) != len(want) {
+				t.Fatalf("emitted %d packets, want %d", len(got), len(want))
+			}
+			for i := range want {
+				if !bytesEqual(got[i], want[i]) {
+					t.Fatalf("segment %d differs from original wire packet (len %d vs %d)", i, len(got[i]), len(want[i]))
+				}
+			}
+			if !bytesEqual(buf[virtioNetHdrLen:], wire) {
+				t.Fatal("original receive buffer was mutated during ErrUnsupportedGSO fallback")
+			}
+		})
+	}
 }
 
 func bytesEqual(a, b []byte) bool {
