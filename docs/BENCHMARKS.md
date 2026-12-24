@@ -144,6 +144,143 @@ jumbo than the library build, on top of the +82–86% measured at MTU 1420 in
 the section above, because super-packets are now forwarded without the
 library's per-packet split and re-merge copies.
 
+## High-latency, lossy WAN: the endpoints' congestion control is the limiter
+
+Every result above is a lossless bridge with ~0 RTT, which isolates datapath
+cost. It says nothing about a real lossy WAN, where the inner TCP flows — not
+the tunnel's forwarding — usually decide throughput. This section records one
+such path so the two effects are not confused.
+
+**This is a single-path measurement, not a controlled benchmark.** It is one
+real client-to-VPS path, measured on the day, and the absolute Mbit/s depend on
+the provider's capacity, cross-traffic, and routing. Read it as a comparison of
+the two tunnels *and their endpoints* on the same path, not as a throughput
+claim about udptunnel in general. The controlled loss experiments (netem) are
+described separately below and are the ones that isolate implementation cost.
+
+Setup: rootless Podman client through the tunnel to a VPS in a North American
+datacenter (single path, measured 2026-12-24), TUN MTU 1420 on both ends,
+measured path RTT ~235 ms with ordinary WAN loss. All figures are iperf3 TCP
+receiver Mbit/s. The trials below were interleaved
+(the two implementations alternated) and used the same iperf3 binary, the same
+MTU, and the same path; a macOS VM sharing the benchmark host was paused so it
+could not perturb the run.
+
+### Throughput with BBR on both endpoints
+
+`tcp_congestion_control=bbr` and `net.core.default_qdisc=fq` were set on both
+endpoints (client and VPS), 8 s per trial, `iperf3 -P 8`:
+
+| Implementation | Trials (Mbit/s) | n | Median | Mean |
+| -------------- | --------------: | -: | -----: | ---: |
+| udptunnel `0cd66bf` | 302, 262, 285, 284, 277, 305, 302, 280 | 8 | 284.5 | 287.1 |
+| AmneziaWG (`amneziawg-go`) | 251, 273, 287, 275, 287, 292, 294, 306 | 8 | 287.0 | 283.1 |
+| Direct, no tunnel (ceiling) | 336, 325, 345 | 3 | 336 | — |
+
+udptunnel/AmneziaWG ratio **0.99x**: the two are indistinguishable on this
+path, and both reach **about 85% of the direct ceiling**. The remaining 15% is the
+cost of any tunnel over this underlay (extra header, TUN crossing, and the
+retransmit behaviour below), not something specific to udptunnel.
+
+### Retransmits for the same goodput
+
+The same path, paired rounds, iperf3 sender `Retr` versus delivered segments at
+MSS 1368 (a segment counts as delivered when its payload arrives; the rate is
+retransmits / delivered segments):
+
+| Round | udptunnel Mbit/s | udptunnel retransmits | udptunnel rate | AmneziaWG Mbit/s | AmneziaWG retransmits | AmneziaWG rate |
+| ----: | ---------------: | --------------------: | -------------: | ---------------: | --------------------: | -------------: |
+| 1 | 284 | 19651 | 9.47% | 283 | 22985 | 11.11% |
+| 2 | 314 | 14880 | 6.48% | 294 | 30097 | 14.00% |
+| 3 | 315 | 16589 | 7.20% | 296 | 24258 | 11.21% |
+| **Median** | | | **7.20%** | | | **11.21%** |
+
+For the same goodput, udptunnel needs about **35% fewer retransmitted
+segments** than AmneziaWG on this path (7.20% vs 11.21% median). Fewer
+retransmits for equal delivered bytes means less time spent recovering lost
+inner packets.
+
+### The controlled experiments
+
+Two controlled checks separate "the tunnel implementation" from "the endpoint's
+congestion control":
+
+* **Lossless dedicated host, two rootful Podman containers on a private
+  bridge**, BBR confirmed inside each container, 8 s, `-P 8`: the previous
+  implementation `7d5cc66` (wireguard-go TUN driver) delivered 4.50 and
+  4.49 Gbit/s; the current `0cd66bf` (the daemon's own `tun/` device) delivered
+  8.18 and 8.15 Gbit/s. On a lossless link the current build is still
+  **~1.82x faster** — the datapath gain described above is unchanged by BBR.
+* **Controlled netem on the dedicated host** (uniform 1/2/3/5% loss,
+  Gilbert-Elliott burst loss, and tight tail-drop queues): udptunnel,
+  AmneziaWG, and the old build were all within noise of each other. Under real
+  loss the tunnel implementation is not the limiter; the inner TCP's reaction
+  to loss is.
+
+### What this means
+
+On a lossy high-RTT path the limiter is the endpoints' TCP congestion control,
+not the tunnel. CUBIC collapses its window on every loss event and then creeps
+back, which on a ~235 ms path costs most of the throughput; that is why the
+same binaries measured roughly half the AmneziaWG rate before BBR was enabled
+on both ends. With BBR on both ends, udptunnel matches AmneziaWG and
+retransmits ~35% fewer segments for the same goodput. On a lossless link
+udptunnel remains ~1.8-2.0x faster.
+
+### Measured parity (record for future runs)
+
+State this plainly so nobody re-chases the wrong knob: with BBR on both
+endpoints udptunnel is **at parity with AmneziaWG** — ratio **0.99x**, median
+**284.5 vs 287.0 Mbit/s** — and both sit at **about 85% of the direct
+336 Mbit/s ceiling** (median). udptunnel retransmits **~35% fewer segments** for the same
+goodput: **7.20% vs 11.21%** median at MSS 1368. On a lossless link udptunnel
+remains ~1.8-2.0x faster than AmneziaWG (see the tables above).
+
+### Already ruled out (tested and rejected)
+
+When the gap first appeared, it was attributed to udptunnel's datapath and the
+following were tried on the same path. **None of them changed throughput**;
+each was measured and reverted, because the actual gap was CUBIC-vs-BBR on the
+endpoints, not a udptunnel datapath defect:
+
+* capping `gsoChunkLimit` to 1, 4, 8 and 16 segments;
+* server `tun0` `txqueuelen` 500 vs 5000;
+* `EnableGsoGro: false`;
+* dropping `EINTR` from the transient send-error retry set;
+* TUN MTU 1280 and 1380 instead of 1420.
+
+Do not re-run these as a first response to a WAN throughput gap: check the
+endpoints' `tcp_congestion_control` first (in the namespaces actually carrying
+the flows), then the BDP/socket buffers below.
+
+### Optional: sizing the client's buffers to the BDP
+
+Separate from the BBR recommendation, and optional. At 336 Mbit/s and 235 ms
+RTT the bandwidth-delay product is ~9.4 MiB (~9.9 MB). The server already raises
+`net.core.rmem_max`/`wmem_max` to 16 MiB, which is ample; the client's 4 MiB
+`rmem_max`/`wmem_max` is ~8 MiB effective on Linux, slightly under the BDP.
+Raising the client's `net.core.rmem_max`/`net.core.wmem_max` (for example to
+16 MiB, matching the server) *may* recover a few percent toward direct speed,
+but it is not the 2x factor and should be measured before and after. See the
+socket-buffer settings in the
+[README throughput-tuning section](../README.md#throughput-tuning-on-high-latency-links).
+
+### Known future cleanup (not changed in this pass)
+
+`maxGSOSegments` (`udp_batch.go:259`) and `gsoChunkLimit` (`tunnel.go:1888`)
+both bound the send path today: `gsoChunkLimit` caps the bytes per
+`UDP_SEGMENT` message, while `maxGSOSegments` caps how many datagrams one
+coalesced super-packet may contain. Merging the two into a single knob is worth
+doing later, but it is a code cleanup, not a performance fix, and no code was
+changed for the numbers above.
+
+The practical fix is a host setting on both endpoints, not an udptunnel
+setting: see
+[Enable BBR on both endpoints for high-latency links](../README.md#enable-bbr-on-both-endpoints-for-high-latency-links)
+in the README. The router script in `scripts/router/` also sets `fq` + `bbr` at
+runtime on the router, but that is for traffic the router terminates; it does
+not change the numbers above, which come from BBR on the two tunnel endpoints.
+
 ## Method and environment
 
 - **Topology:** two rootless Podman containers on one dedicated 8-thread
@@ -198,8 +335,11 @@ deliberate 16 B/1-alloc exception).
 
 **Does not tell you:**
 
-* Real-world WAN throughput (this bridge has ~0 RTT and no loss; a real
-  link is limited by bandwidth-delay product, loss, and TCP windows).
+* Real-world WAN throughput in general (this bridge has ~0 RTT and no loss; a
+  real link is limited by bandwidth-delay product, loss, and TCP windows). The
+  one real lossy WAN path measured here is in
+  [High-latency, lossy WAN](#high-latency-lossy-wan-the-endpoints-congestion-control-is-the-limiter);
+  it is a single-path measurement, not a controlled benchmark.
 * Anything about security. udptunnel sends **unencrypted** UDP; WireGuard
   authenticates and encrypts every packet. udptunnel is faster and cheaper
   per bit in part because it does not do that work. Use udptunnel only

@@ -41,6 +41,13 @@ breaking configuration rename.
   tests against a fake `ip` executable, and fuzz targets for every
   internet-facing parser.
 * `-version` flag: `udptunnel -version` prints the version and git revision.
+* README guidance on enabling BBR plus `fq` on both endpoints for high-latency,
+  lossy links, with the measured evidence in `docs/BENCHMARKS.md`: with BBR at
+  both ends udptunnel matches AmneziaWG (0.99x) at 85% of the direct TCP
+  ceiling and retransmits ~35% fewer segments for the same goodput, while
+  keeping its ~1.8x lossless throughput advantage. The router script sets the
+  same value at runtime for traffic the router itself terminates, next to its
+  `modprobe tun`.
 * Challenge tokens now carry a `p1:` version marker, and the auth reply to a
   challenge may carry an optional preferred IPv4 as a fifth field
   (`auth|<secret>|<nonce>|<token>|<preferredIPv4>`). A client that already

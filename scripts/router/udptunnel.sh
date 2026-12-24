@@ -67,6 +67,18 @@ cat << EOF > ut.json
 {"Server":"${VPN_IP}:8700","Secret":"${SECRET_JSON}"}
 EOF
 
+# A lossy high-RTT link is dominated by loss-triggered window collapse in the
+# endpoints' TCP stacks, not by udptunnel itself: with BBR at both endpoints the
+# tunnel keeps its window across a loss and retransmits less. Set it live, the
+# same way `modprobe tun` below is live only: nothing is persisted across a
+# reboot, and a kernel without tcp_bbr keeps its current congestion control
+# instead of failing the install. Note that only traffic the router itself
+# terminates uses this setting; the BBR that helps a tunnel belongs on the two
+# endpoints that terminate the TCP flow (the VPS and the clients behind it).
+modprobe tcp_bbr || true
+sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr || true
+echo "congestion control: $(cat /proc/sys/net/ipv4/tcp_congestion_control), qdisc: $(cat /proc/sys/net/core/default_qdisc)"
+
 modprobe tun
 ./udptunnel ut.json &> ut.log &
 PID=$!

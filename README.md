@@ -420,6 +420,81 @@ every 30 seconds for packets it rejected.
   until the next heartbeat re-registers it; a shorter interval recovers faster
   at a small cost in control traffic.
 
+### Enable BBR on both endpoints for high-latency links ###
+
+On a lossy, high-RTT path the tunnel is rarely the limiter: the endpoints'
+TCP congestion control is. With the default CUBIC, every packet loss collapses
+the congestion window and throughput creeps back over the ~200+ ms RTT, which
+can halve a flow's rate on a path that merely drops a few tenths of a percent.
+BBR does not react to loss as a congestion signal, so it holds a much larger
+window on the same path. Measured on a ~235 ms lossy WAN with BBR on both ends,
+udptunnel matched AmneziaWG (0.99x) at about 85% of the direct path ceiling; see
+[High-latency, lossy WAN](docs/BENCHMARKS.md#high-latency-lossy-wan-the-endpoints-congestion-control-is-the-limiter)
+in `docs/BENCHMARKS.md`.
+
+This is a **host setting, not an udptunnel setting**. Enable it on **both**
+endpoints — client and server — because a single end-to-end TCP flow is only
+as fast as the slower of the two ends' congestion control. It needs a kernel
+that ships `tcp_bbr` (Linux >= 4.9); check with
+`sysctl net.ipv4.tcp_available_congestion_control` before assuming it exists.
+
+```sh
+# Load the module at boot (safe to run even if it is built in).
+echo tcp_bbr | sudo tee /etc/modules-load.d/99-udptunnel-bbr.conf
+
+# fq + bbr for new flows; takes effect immediately on the next flow.
+printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' |
+  sudo tee /etc/sysctl.d/99-udptunnel-bbr.conf >/dev/null
+sudo sysctl --system
+
+# Verify.
+sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc
+```
+
+Setting `net.core.default_qdisc=fq` matters: BBR expects an fq (or fq_codel)
+qdisc for pacing.
+
+The router script in [`scripts/router/`](scripts/router/) applies this at
+runtime on the router itself, next to its `modprobe tun`, so it needs no sysctl
+files of its own. It does not persist the setting across a reboot, and it does
+not probe for BBR support: it runs `modprobe tcp_bbr` (ignoring failure, since
+the module may be built in), then
+`sysctl -w net.ipv4.tcp_congestion_control=bbr || true`, and logs whatever value
+the kernel ended up with. On a kernel without `tcp_bbr` both steps fail quietly
+and the log shows a `cubic` line — the install still succeeds, and no forwarded
+traffic is affected either way (see below).
+
+BBR is a TCP setting, so it only affects TCP connections that **terminate on
+the host you set it on** — it does nothing to packets the host merely forwards.
+In the measurement above iperf3 ran on the two tunnel endpoints, so setting
+BBR there covered the inner flows. If your topology is a router running
+udptunnel with clients behind it, BBR has to go on the machine that actually
+terminates the TCP connection (the laptop, phone, or server), not on the
+router, and it is still worth setting on the VPS for anything that terminates
+there. If the kernel has no BBR and no fq, leave both alone: udptunnel works
+unchanged and you keep the default CUBIC behaviour.
+
+**Verify inside the namespace or container, not just on the host.** Some
+container runtimes give each container its own network namespace and do not
+inherit the host's `net.ipv4.tcp_congestion_control`; a new netns can fall back
+to `cubic` even though the host reads `bbr`. This matters for anyone benching
+udptunnel in containers, and it is the most common reason "BBR is on" yet the
+numbers look like CUBIC. Check the value that actually applies to the flows:
+
+```sh
+# Host:
+sysctl net.ipv4.tcp_congestion_control
+
+# Inside a container / netns (the one that matters):
+podman exec <container> cat /proc/sys/net/ipv4/tcp_congestion_control
+# or:  ip netns exec <ns> cat /proc/sys/net/ipv4/tcp_congestion_control
+```
+
+If it reads `cubic`, set it explicitly for that container, for example
+`podman run --sysctl net.ipv4.tcp_congestion_control=bbr ...` (or the
+equivalent for your runtime), and confirm with the `cat` above before
+measuring.
+
 ### Copy/paste settings: VPS server and OpenWrt client ###
 
 Apply as root. On the VPS, via `/etc/sysctl.d`:
@@ -478,11 +553,12 @@ sysctl net.core.rmem_max net.core.wmem_max
 With defaults near 212 KB the effective buffer is only about 416 KB after
 kernel bookkeeping, which supports roughly 24 Mbps at 140 ms RTT. Raising
 `rmem_max`/`wmem_max` above 4 MiB on both sides is what makes the daemon's
-existing request effective. BBR is intentionally omitted from the router: it
-does not affect flows merely forwarded through the tunnel and may not exist in
-the OpenWrt kernel. The devices behind the router (laptops, phones) need the
-TCP `rmem`/`wmem` and BBR settings for a single fast flow; applying them only on
-the VPS and router does not widen an end-to-end TCP window. Check the result
+existing request effective. Since a single end-to-end TCP flow is only as
+fast as the slower end's congestion control, BBR only pays off when it is set
+on **both** endpoints
+(see [Enable BBR on both endpoints for high-latency links](#enable-bbr-on-both-endpoints-for-high-latency-links)
+above). Applying it on the VPS alone does not widen a flow that terminates
+behind the client. Check the result
 with `ss -u -a -m` while the tunnel is running and `netstat -su` for
 `RcvbufErrors`.
 
