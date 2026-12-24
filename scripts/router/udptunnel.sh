@@ -79,6 +79,16 @@ modprobe tcp_bbr || true
 sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr || true
 echo "congestion control: $(cat /proc/sys/net/ipv4/tcp_congestion_control), qdisc: $(cat /proc/sys/net/core/default_qdisc)"
 
+# The router's default TCP autotuning ceiling is ~256 KiB, which on a high-RTT
+# path caps a single flow at roughly buffer/RTT (measured ~6 Mbit/s at 150 ms).
+# Raise the autotuning max so BBR can grow the window; set before the daemon
+# starts so its 4 MiB UDP socket request is not clipped by core max either.
+sysctl -w net.ipv4.tcp_rmem='4096 131072 4194304' \
+           net.ipv4.tcp_wmem='4096 65536 4194304' \
+           net.core.rmem_max=4194304 net.core.wmem_max=4194304 \
+           net.core.rmem_default=1048576 net.core.wmem_default=1048576 || true
+echo "tcp_rmem: $(cat /proc/sys/net/ipv4/tcp_rmem), tcp_wmem: $(cat /proc/sys/net/ipv4/tcp_wmem)"
+
 modprobe tun
 ./udptunnel ut.json &> ut.log &
 PID=$!

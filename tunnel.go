@@ -90,8 +90,13 @@ type tunnel struct {
 	denyCh      chan string
 	challengeCh chan authChallenge
 
+	// authNonces holds the nonces of recently sent auth requests. A retry can
+	// rotate the nonce while the server's reply to the previous request is
+	// still in flight (for example across a lossy high-RTT link), so a reply
+	// carrying the immediately previous nonce must still be accepted instead of
+	// being counted as an unrecognised control message.
 	authNonceMu sync.Mutex
-	authNonce   string
+	authNonces  []string
 
 	// drops counts packets rejected on the hot path. Incrementing an atomic is
 	// the entire cost of a rejected packet: no logging, no formatting, no
@@ -1554,15 +1559,30 @@ func (t *tunnel) evictSessionLocked(addr netip.AddrPort, secret string) (tunnelI
 
 func (t *tunnel) setAuthNonce(nonce string) {
 	t.authNonceMu.Lock()
-	t.authNonce = nonce
+	if nonce == "" {
+		t.authNonces = nil
+	} else {
+		// Keep only a short window of in-flight nonces: enough to cover a
+		// reply to a just-rotated retry, bounded so an attacker cannot grow
+		// the list.
+		const maxPendingNonces = 3
+		t.authNonces = append(t.authNonces, nonce)
+		if n := len(t.authNonces); n > maxPendingNonces {
+			t.authNonces = append(t.authNonces[:0], t.authNonces[n-maxPendingNonces:]...)
+		}
+	}
 	t.authNonceMu.Unlock()
 }
 
 func (t *tunnel) checkAuthNonce(nonce string) bool {
 	t.authNonceMu.Lock()
-	want := t.authNonce
-	t.authNonceMu.Unlock()
-	return want != "" && subtle.ConstantTimeCompare([]byte(nonce), []byte(want)) == 1
+	defer t.authNonceMu.Unlock()
+	for _, want := range t.authNonces {
+		if subtle.ConstantTimeCompare([]byte(nonce), []byte(want)) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *tunnel) handleChallenge(payload []byte) {
