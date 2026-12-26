@@ -495,7 +495,7 @@ func TestCompactGSORejectsConnectionControl(t *testing.T) {
 
 // TestInboundGRORejectsHeaderMismatch verifies a packet that differs from the
 // run in anything but the fields that must change per segment (IP id, TCP
-// sequence and ack numbers, checksums, total length, PSH) is not merged: merging it
+// sequence number, checksums, total length, PSH) is not merged: merging it
 // would silently discard its header, and a differing TCP header length would
 // splice option bytes into the payload.
 func TestInboundGRORejectsHeaderMismatch(t *testing.T) {
@@ -511,6 +511,15 @@ func TestInboundGRORejectsHeaderMismatch(t *testing.T) {
 		name          string
 		first, second []byte
 	}{
+		{
+			name:  "tcp ack_seq",
+			first: plain(1000),
+			second: func() []byte {
+				p := append([]byte(nil), plain(2000)...)
+				binary.BigEndian.PutUint32(p[28:], 42)
+				return p
+			}(),
+		},
 		{
 			// Same total size, but the second packet's TCP header is 4 bytes
 			// longer: merging would splice its option bytes into the payload.
@@ -1047,5 +1056,189 @@ func TestBuilderWireRejectsMalformedHeaderLen(t *testing.T) {
 	// TCP with even HdrLen=44 that disagrees with data offset 5 (20 bytes).
 	if _, _, ok := b.Wire(tcpSup, Header{Flags: FlagNeedsCsum, GSOType: GSOTCPv4, HdrLen: 44, GSOSize: 100, CsumStart: 20, CsumOffset: 16}); ok {
 		t.Fatal("Builder accepted TCP super-packet whose HdrLen disagrees with TCP data offset")
+	}
+}
+
+func TestCompactSuperPacketAckSeq(t *testing.T) {
+	const segPay, nSeg = 1000, 3
+	buildWithOpts := func(ipOpts, tcpOpts []byte) ([]byte, int, int) {
+		iphLen := ipv4HeaderLen + len(ipOpts)
+		tcphLen := 20 + len(tcpOpts)
+		hdrLen := iphLen + tcphLen
+		segSize := hdrLen + segPay
+		var segs []byte
+		for i := 0; i < nSeg; i++ {
+			pkt := make([]byte, segSize)
+			pkt[0] = 0x40 | byte(iphLen/4)
+			binary.BigEndian.PutUint16(pkt[2:], uint16(segSize))
+			pkt[8] = 64
+			pkt[9] = tcp
+			copy(pkt[12:16], []byte{10, 0, 0, 1})
+			copy(pkt[16:20], []byte{10, 0, 0, 2})
+			copy(pkt[ipv4HeaderLen:], ipOpts)
+			binary.BigEndian.PutUint16(pkt[iphLen:], 1234)
+			binary.BigEndian.PutUint16(pkt[iphLen+2:], 80)
+			binary.BigEndian.PutUint32(pkt[iphLen+4:], uint32(1000+i*segPay))
+			binary.BigEndian.PutUint32(pkt[iphLen+8:], 555) // ack_seq
+			pkt[iphLen+12] = byte(tcphLen/4) << 4
+			flags := byte(tcpFlagACK)
+			if i == nSeg-1 {
+				flags |= tcpFlagPSH
+			}
+			pkt[iphLen+13] = flags
+			binary.BigEndian.PutUint16(pkt[iphLen+14:], 8192)
+			copy(pkt[iphLen+20:], tcpOpts)
+			for j := 0; j < segPay; j++ {
+				pkt[hdrLen+j] = byte(j)
+			}
+			binary.BigEndian.PutUint16(pkt[10:], ^checksumFold(checksumSum(pkt[:iphLen], 0)))
+			sum := pseudoHeaderSum(tcp, pkt[12:16], pkt[16:20], len(pkt)-iphLen)
+			binary.BigEndian.PutUint16(pkt[iphLen+16:], ^checksumFold(checksumSum(pkt[iphLen:], sum)))
+			segs = append(segs, pkt...)
+		}
+		buf := make([]byte, HeaderLen+len(segs))
+		copy(buf[HeaderLen:], segs)
+		return buf, segSize, iphLen
+	}
+
+	for _, tc := range []struct {
+		name            string
+		ipOpts, tcpOpts []byte
+	}{
+		{name: "plain fast path", ipOpts: nil, tcpOpts: nil},
+		{name: "tcp options generic path", ipOpts: nil, tcpOpts: []byte{1, 1, 1, 1}},
+		{name: "ipv4 options generic path", ipOpts: []byte{1, 1, 1, 1}, tcpOpts: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Positive control: matching ack_seq compacts cleanly.
+			okBuf, segSize, iphLen := buildWithOpts(tc.ipOpts, tc.tcpOpts)
+			hdrLen := segSize - segPay
+			hdr, total, ok := CompactSuperPacket(okBuf, HeaderLen, len(okBuf)-HeaderLen, segSize)
+			if !ok {
+				t.Fatalf("CompactSuperPacket rejected matching ack_seq on %s", tc.name)
+			}
+			if hdr.Flags != FlagNeedsCsum || hdr.GSOType != GSOTCPv4 ||
+				int(hdr.CsumStart) != iphLen || int(hdr.HdrLen) != hdrLen ||
+				hdr.CsumOffset != 16 || hdr.GSOSize != segPay {
+				t.Fatalf("unexpected virtio header on %s: %+v", tc.name, hdr)
+			}
+			comp := okBuf[HeaderLen:total]
+			if int(binary.BigEndian.Uint16(comp[2:4])) != len(comp) {
+				t.Fatalf("compacted tot_len = %d, want %d (%s)", binary.BigEndian.Uint16(comp[2:4]), len(comp), tc.name)
+			}
+			if sum := checksumFold(checksumSum(comp[:iphLen], 0)); sum != 0xffff {
+				t.Fatalf("compacted IPv4 header checksum invalid: %#x (%s)", sum, tc.name)
+			}
+
+			// Mismatch on interior segment (seg 1) and final segment (seg 2).
+			for _, segIdx := range []int{1, 2} {
+				buf, segSize, iphLen := buildWithOpts(tc.ipOpts, tc.tcpOpts)
+				seg := buf[HeaderLen+segIdx*segSize : HeaderLen+(segIdx+1)*segSize]
+				binary.BigEndian.PutUint32(seg[iphLen+8:], binary.BigEndian.Uint32(seg[iphLen+8:])+1)
+				// Recompute TCP checksum so ack_seq is the only difference.
+				seg[iphLen+16], seg[iphLen+17] = 0, 0
+				sum := pseudoHeaderSum(tcp, seg[12:16], seg[16:20], len(seg)-iphLen)
+				binary.BigEndian.PutUint16(seg[iphLen+16:], ^checksumFold(checksumSum(seg[iphLen:], sum)))
+				orig := append([]byte(nil), buf...)
+				if _, _, ok := CompactSuperPacket(buf, HeaderLen, len(buf)-HeaderLen, segSize); ok {
+					t.Fatalf("CompactSuperPacket accepted ack_seq mismatch on seg %d (%s)", segIdx, tc.name)
+				}
+				if !bytes.Equal(buf, orig) {
+					t.Fatalf("CompactSuperPacket mutated buf on rejected seg %d (%s)", segIdx, tc.name)
+				}
+			}
+		})
+	}
+}
+
+func TestCompleteChecksumGuardsAndUDP(t *testing.T) {
+	// Reject ICMP.
+	_, icmp := testSuperPacket(64, 1)
+	icmp[9] = 1
+	if CompleteChecksum(icmp, Header{Flags: FlagNeedsCsum, CsumStart: 20, CsumOffset: 2}) {
+		t.Fatal("CompleteChecksum accepted ICMP packet")
+	}
+
+	// Reject IPv4 fragment with MF set.
+	_, fragMF := testSuperPacket(64, 1)
+	fragMF[6] |= 0x20
+	if CompleteChecksum(fragMF, Header{Flags: FlagNeedsCsum, CsumStart: 20, CsumOffset: 16}) {
+		t.Fatal("CompleteChecksum accepted IPv4 fragment with MF set")
+	}
+
+	// Reject IPv4 fragment with non-zero offset.
+	_, fragOff := testSuperPacket(64, 1)
+	fragOff[7] = 1
+	if CompleteChecksum(fragOff, Header{Flags: FlagNeedsCsum, CsumStart: 20, CsumOffset: 16}) {
+		t.Fatal("CompleteChecksum accepted IPv4 fragment with non-zero offset")
+	}
+
+	// Reject short TCP transport header (< 20 bytes).
+	shortTCP := make([]byte, 20+19)
+	shortTCP[0] = 0x45
+	binary.BigEndian.PutUint16(shortTCP[2:], uint16(len(shortTCP)))
+	shortTCP[9] = tcp
+	if CompleteChecksum(shortTCP, Header{Flags: FlagNeedsCsum, CsumStart: 20, CsumOffset: 16}) {
+		t.Fatal("CompleteChecksum accepted truncated TCP header")
+	}
+
+	// Reject short UDP transport header (< 8 bytes).
+	shortUDP := make([]byte, 20+7)
+	shortUDP[0] = 0x45
+	binary.BigEndian.PutUint16(shortUDP[2:], uint16(len(shortUDP)))
+	shortUDP[9] = udp
+	if CompleteChecksum(shortUDP, Header{Flags: FlagNeedsCsum, CsumStart: 20, CsumOffset: 6}) {
+		t.Fatal("CompleteChecksum accepted truncated UDP header")
+	}
+
+	// Valid UDP checksum calculation.
+	_, udpPkt := testUDPSuperPacket(100, 1)
+	udpHdr := Header{Flags: FlagNeedsCsum, CsumStart: 20, CsumOffset: 6}
+	if !CompleteChecksum(udpPkt, udpHdr) {
+		t.Fatal("CompleteChecksum rejected valid UDP packet")
+	}
+	if !validChecksum(udpPkt, 20) {
+		t.Fatal("CompleteChecksum produced invalid UDP checksum")
+	}
+
+	// Valid UDP packet whose computed checksum folds to 0 -> must become 0xffff.
+	_, zeroUDP := testUDPSuperPacket(2, 1)
+	zeroUDP[26], zeroUDP[27] = 0, 0
+	zeroUDP[28], zeroUDP[29] = 0, 0
+	base := pseudoHeaderSum(udp, zeroUDP[12:16], zeroUDP[16:20], len(zeroUDP)-20)
+	base = checksumSum(zeroUDP[20:], base)
+	binary.BigEndian.PutUint16(zeroUDP[28:], ^checksumFold(base))
+	if !CompleteChecksum(zeroUDP, udpHdr) {
+		t.Fatal("CompleteChecksum rejected zero-checksum UDP packet")
+	}
+	if got := binary.BigEndian.Uint16(zeroUDP[26:]); got != 0xffff {
+		t.Fatalf("UDP zero checksum = %#x, want 0xffff", got)
+	}
+}
+
+func TestInboundGRORejectsHeaderLengthMismatch(t *testing.T) {
+	const headroom = HeaderLen
+	feed := func(g *GRO, pkt []byte) bool {
+		buf := make([]byte, headroom+len(pkt))
+		copy(buf[headroom:], pkt)
+		return g.Add(buf, headroom, len(pkt))
+	}
+
+	// Shorter final segment with longer TCP header (40 -> 44 bytes).
+	var g1 GRO
+	if !feed(&g1, testTCPPacketWithOptions(1000, nil, 1000, tcpFlagACK)) {
+		t.Fatal("first packet rejected")
+	}
+	if feed(&g1, testTCPPacketWithOptions(2000, []byte{1, 1, 1, 1}, 500, tcpFlagPSH|tcpFlagACK)) {
+		t.Fatal("GRO accepted shorter final segment with longer header")
+	}
+
+	// Shorter final segment with shorter TCP header (44 -> 40 bytes).
+	var g2 GRO
+	if !feed(&g2, testTCPPacketWithOptions(1000, []byte{1, 1, 1, 1}, 1000, tcpFlagACK)) {
+		t.Fatal("first packet with options rejected")
+	}
+	if feed(&g2, testTCPPacketWithOptions(2000, nil, 500, tcpFlagPSH|tcpFlagACK)) {
+		t.Fatal("GRO accepted shorter final segment with shorter header")
 	}
 }

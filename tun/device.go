@@ -279,7 +279,7 @@ func CompleteChecksum(pkt []byte, hdr Header) bool {
 	if iphLen < ipv4HeaderLen || at+2 > len(pkt) || len(pkt) > MaxPacket {
 		return false
 	}
-	if pkt[0]>>4 != 4 {
+	if pkt[0]>>4 != 4 || ipv4Fragment(pkt) {
 		return false
 	}
 	if iphLen != int(pkt[0]&0x0f)*4 {
@@ -289,11 +289,21 @@ func CompleteChecksum(pkt []byte, hdr Header) bool {
 		return false
 	}
 	protocol := pkt[9]
-	if (protocol == tcp && hdr.CsumOffset != 16) || (protocol == udp && hdr.CsumOffset != 6) {
+	transLen := len(pkt) - iphLen
+	switch protocol {
+	case tcp:
+		if hdr.CsumOffset != 16 || transLen < 20 {
+			return false
+		}
+	case udp:
+		if hdr.CsumOffset != 6 || transLen < 8 {
+			return false
+		}
+	default:
 		return false
 	}
 	pkt[at], pkt[at+1] = 0, 0
-	sum := pseudoHeaderSum(protocol, pkt[12:16], pkt[16:20], len(pkt)-iphLen)
+	sum := pseudoHeaderSum(protocol, pkt[12:16], pkt[16:20], transLen)
 	csum := ^checksumFold(checksumSum(pkt[iphLen:], sum))
 	if csum == 0 && protocol == udp {
 		// A zero UDP checksum means "no checksum", so the all-ones form is used.

@@ -264,10 +264,12 @@ type GRO struct {
 
 // sameHeaders reports whether pkt's IPv4 and TCP headers match the run's, apart
 // from the fields that legitimately differ between segments: the IPv4 id and
-// header checksum, the IP total length, the TCP sequence and ACK numbers, the
-// TCP checksum, and the PSH flag. Merging a packet with different TCP options
-// or window would silently discard its header, and a differing option length
-// would splice option bytes into the payload, so those must match.
+// header checksum, the IP total length, the TCP sequence number, the TCP
+// checksum, and the PSH flag. The ACK number must match so a newer piggybacked
+// ACK is never silently discarded (matching Linux tcp_gro_receive). Merging a
+// packet with different TCP options or window would silently discard its
+// header, and a differing option length would splice option bytes into the
+// payload, so those must match.
 func (g *GRO) sameHeaders(pkt []byte) bool {
 	if len(g.header) != g.hdrLen {
 		return false
@@ -281,11 +283,6 @@ func (g *GRO) sameHeaders(pkt []byte) bool {
 			continue // IPv4 total length (covered by the size comparison)
 		case i >= iphLen+4 && i < iphLen+8, i >= iphLen+16 && i < iphLen+18:
 			continue // TCP sequence number, TCP checksum
-		case i >= iphLen+8 && i < iphLen+12:
-			// The ACK number is cumulative and differs on nearly every packet
-			// of a bidirectional flow; keeping the first packet's value is
-			// always safe (it never acknowledges data the peer has not sent).
-			continue
 		case i == g.flagsAt:
 			// PSH differs legitimately: it is set on the packet that ends the
 			// run and cleared on the ones before it.
@@ -337,7 +334,7 @@ func (g *GRO) Add(buf []byte, headroom, n int) bool {
 	if !final && (n > g.seg || n-hdrLen <= 0 || flags&tcpFlagPSH == 0) {
 		return false
 	}
-	if g.closed || headroom != g.headroom || flow != g.flow || seq != g.nextSeq || !g.sameHeaders(pkt) {
+	if g.closed || headroom != g.headroom || hdrLen != g.hdrLen || flow != g.flow || seq != g.nextSeq || !g.sameHeaders(pkt) {
 		return false
 	}
 	cur := g.n
@@ -374,6 +371,11 @@ func (g *GRO) Add(buf []byte, headroom, n int) bool {
 		g.closed = true
 	}
 	return true
+}
+
+// Len reports the number of packets currently held in the run.
+func (g *GRO) Len() int {
+	return g.fired
 }
 
 // Flush writes the packets held in the run to the device and resets it: one
@@ -514,6 +516,7 @@ func CompactSuperPacket(buf []byte, headroom, n, segSize int) (Header, int, bool
 		fragTTLProto := binary.NativeEndian.Uint32(pkt[6:10])
 		addrs := binary.NativeEndian.Uint64(pkt[12:20])
 		ports := binary.NativeEndian.Uint32(pkt[20:24])
+		ack := binary.NativeEndian.Uint32(pkt[28:32])
 		doff := pkt[32]
 		win := binary.NativeEndian.Uint16(pkt[34:36])
 		urg := binary.NativeEndian.Uint16(pkt[38:40])
@@ -525,6 +528,7 @@ func CompactSuperPacket(buf []byte, headroom, n, segSize int) (Header, int, bool
 				binary.NativeEndian.Uint64(seg[12:20]) != addrs ||
 				binary.NativeEndian.Uint32(seg[20:24]) != ports ||
 				binary.BigEndian.Uint32(seg[24:28]) != nextSeq ||
+				binary.NativeEndian.Uint32(seg[28:32]) != ack ||
 				seg[32] != doff ||
 				seg[33] != baseFlags ||
 				binary.NativeEndian.Uint16(seg[34:36]) != win ||
@@ -541,6 +545,7 @@ func CompactSuperPacket(buf []byte, headroom, n, segSize int) (Header, int, bool
 			binary.NativeEndian.Uint64(seg[12:20]) != addrs ||
 			binary.NativeEndian.Uint32(seg[20:24]) != ports ||
 			binary.BigEndian.Uint32(seg[24:28]) != nextSeq ||
+			binary.NativeEndian.Uint32(seg[28:32]) != ack ||
 			seg[32] != doff ||
 			flags&(tcpFlagSYN|tcpFlagRST|tcpFlagCWR) != 0 ||
 			flags&^uint8(tcpFlagFIN|tcpFlagPSH) != baseFlags ||
@@ -686,10 +691,13 @@ func sameSegmentIPv4Header(first, seg []byte, iphLen int) bool {
 }
 
 // sameSegmentTCPHeader reports whether seg's TCP header matches first's in
-// every field except seq (4..8), ack (8..12), flags (13), and checksum
-// (16..18). Callers validate seq and flags separately.
+// every field except seq (4..8), flags (13), and checksum (16..18). Callers
+// validate seq and flags separately.
 func sameSegmentTCPHeader(first, seg []byte, iphLen, hdrLen int) bool {
 	if binary.NativeEndian.Uint32(first[iphLen:iphLen+4]) != binary.NativeEndian.Uint32(seg[iphLen:iphLen+4]) {
+		return false
+	}
+	if binary.NativeEndian.Uint32(first[iphLen+8:iphLen+12]) != binary.NativeEndian.Uint32(seg[iphLen+8:iphLen+12]) {
 		return false
 	}
 	if first[iphLen+12] != seg[iphLen+12] {

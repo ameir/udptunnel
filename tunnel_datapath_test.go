@@ -297,16 +297,231 @@ func TestForwardOutboundGSOSuperPacketAndOversizedSeg(t *testing.T) {
 }
 
 func TestIsTransientSendError(t *testing.T) {
-	for _, err := range []error{syscall.EAGAIN, syscall.EWOULDBLOCK, syscall.ENOBUFS, syscall.EINTR} {
+	for _, err := range []error{syscall.EAGAIN, syscall.EWOULDBLOCK, syscall.ENOBUFS} {
 		if !isTransientSendError(err) {
 			t.Errorf("isTransientSendError(%v) = false, want true", err)
 		}
 	}
-	for _, err := range []error{syscall.EPERM, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EMSGSIZE, syscall.EINVAL, net.ErrClosed} {
+	for _, err := range []error{syscall.EINTR, syscall.EPERM, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EMSGSIZE, syscall.EINVAL, net.ErrClosed} {
 		if isTransientSendError(err) {
 			t.Errorf("isTransientSendError(%v) = true, want false", err)
 		}
 	}
+}
+
+func TestSendPacketsEINTRRetry(t *testing.T) {
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5000}
+	mkPkts := func() []udpPacket {
+		return []udpPacket{
+			{data: []byte("p0"), addr: addr},
+			{data: []byte("p1"), addr: addr},
+			{data: []byte("p2"), addr: addr},
+		}
+	}
+
+	t.Run("partial progress retries immediately without alloc or log", func(t *testing.T) {
+		ctx := context.Background()
+		pkts := mkPkts()
+		calls := 0
+		logged := 0
+		writeBatch := func(batch []udpPacket) (int, error) {
+			calls++
+			if calls == 1 {
+				if len(batch) != 3 {
+					t.Fatalf("call 1 len = %d, want 3", len(batch))
+				}
+				return 1, syscall.EINTR
+			}
+			if len(batch) != 2 || string(batch[0].data) != "p1" || string(batch[1].data) != "p2" {
+				t.Fatalf("call 2 did not advance past sent packet: len=%d first=%q", len(batch), batch[0].data)
+			}
+			return 2, nil
+		}
+		logErr := func(error) { logged++ }
+		if rest := sendPackets(ctx, pkts, writeBatch, logErr); len(rest) != 0 {
+			t.Fatalf("sendPackets returned pending %d packets, want 0", len(rest))
+		}
+		if calls != 2 {
+			t.Fatalf("calls = %d, want 2", calls)
+		}
+		if logged != 0 {
+			t.Fatalf("logWriteErr called %d times on EINTR, want 0", logged)
+		}
+
+		// Steady-state EINTR retry allocates nothing.
+		allocs := testing.AllocsPerRun(50, func() {
+			calls = 0
+			if rest := sendPackets(ctx, pkts, writeBatch, logErr); len(rest) != 0 {
+				t.Fatal("unexpected pending packets")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("sendPackets EINTR retry allocated %v times per call, want 0", allocs)
+		}
+	})
+
+	t.Run("exits cleanly on canceled ctx", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		calls := 0
+		rest := sendPackets(ctx, mkPkts(), func(batch []udpPacket) (int, error) {
+			calls++
+			return 0, syscall.EINTR
+		}, func(error) { t.Fatal("unexpected logWriteErr on EINTR") })
+		if rest != nil || calls != 1 {
+			t.Fatalf("got rest=%d calls=%d, want nil and 1", len(rest), calls)
+		}
+	})
+
+	t.Run("bounds repeated EINTR without progress", func(t *testing.T) {
+		calls := 0
+		rest := sendPackets(context.Background(), mkPkts(), func(batch []udpPacket) (int, error) {
+			calls++
+			return 0, syscall.EINTR
+		}, func(error) { t.Fatal("unexpected logWriteErr on EINTR") })
+		if calls != maxConsecutiveEINTR+1 {
+			t.Fatalf("calls = %d, want %d", calls, maxConsecutiveEINTR+1)
+		}
+		if len(rest) != 3 {
+			t.Fatalf("pending len = %d, want 3", len(rest))
+		}
+	})
+
+	t.Run("EAGAIN copies pending and logs", func(t *testing.T) {
+		pkts := mkPkts()
+		logged := 0
+		rest := sendPackets(context.Background(), pkts, func(batch []udpPacket) (int, error) {
+			return 1, syscall.EAGAIN
+		}, func(err error) {
+			if !errors.Is(err, syscall.EAGAIN) {
+				t.Fatalf("logged %v, want EAGAIN", err)
+			}
+			logged++
+		})
+		if logged != 1 || len(rest) != 2 {
+			t.Fatalf("logged=%d len(rest)=%d, want 1 and 2", logged, len(rest))
+		}
+		// Must be a copy so mutating the source slice does not affect pending.
+		pkts[1].data[0] = 'X'
+		if string(rest[0].data) != "p1" {
+			t.Fatalf("pending packet aliased caller buffer: %q", rest[0].data)
+		}
+	})
+
+	t.Run("EINTR partial progress then permanent error", func(t *testing.T) {
+		calls := 0
+		logged := 0
+		rest := sendPackets(context.Background(), mkPkts(), func(batch []udpPacket) (int, error) {
+			calls++
+			if calls == 1 {
+				if len(batch) != 3 {
+					t.Fatalf("call 1 len = %d, want 3", len(batch))
+				}
+				return 1, syscall.EINTR
+			}
+			if len(batch) != 2 || string(batch[0].data) != "p1" || string(batch[1].data) != "p2" {
+				t.Fatalf("call 2 unexpected batch: len=%d first=%q", len(batch), batch[0].data)
+			}
+			return 0, syscall.EPERM
+		}, func(err error) {
+			if !errors.Is(err, syscall.EPERM) {
+				t.Fatalf("logged %v, want EPERM", err)
+			}
+			logged++
+		})
+		if rest != nil || calls != 2 || logged != 1 {
+			t.Fatalf("got rest=%d calls=%d logged=%d, want nil, 2, 1", len(rest), calls, logged)
+		}
+	})
+
+	t.Run("EINTR partial progress then EAGAIN", func(t *testing.T) {
+		pkts := mkPkts()
+		calls := 0
+		logged := 0
+		rest := sendPackets(context.Background(), pkts, func(batch []udpPacket) (int, error) {
+			calls++
+			if calls == 1 {
+				if len(batch) != 3 {
+					t.Fatalf("call 1 len = %d, want 3", len(batch))
+				}
+				return 1, syscall.EINTR
+			}
+			if len(batch) != 2 || string(batch[0].data) != "p1" || string(batch[1].data) != "p2" {
+				t.Fatalf("call 2 unexpected batch: len=%d first=%q", len(batch), batch[0].data)
+			}
+			return 0, syscall.EAGAIN
+		}, func(err error) {
+			if !errors.Is(err, syscall.EAGAIN) {
+				t.Fatalf("logged %v, want EAGAIN", err)
+			}
+			logged++
+		})
+		if calls != 2 || logged != 1 || len(rest) != 2 {
+			t.Fatalf("got calls=%d logged=%d len(rest)=%d, want 2, 1, 2", calls, logged, len(rest))
+		}
+		pkts[1].data[0] = 'X'
+		if string(rest[0].data) != "p1" {
+			t.Fatalf("pending packet aliased caller buffer: %q", rest[0].data)
+		}
+	})
+}
+
+func TestForwardInboundSplitsOnAckSeqChange(t *testing.T) {
+	srv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP server: %v", err)
+	}
+	defer srv.Close()
+	own, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP own: %v", err)
+	}
+
+	tn := &tunnel{log: discardLogger{}}
+	tn.setServerAddr(srv.LocalAddr().(*net.UDPAddr))
+	dev := newFakeTUN()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go tn.forwardInbound(ctx, dev, own, newProtocolFilter())
+
+	mkTCP := func(seq, ack uint32, payLen int, flags byte) []byte {
+		pkt := make([]byte, 40+payLen)
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[8] = 64
+		pkt[9] = tcp
+		copy(pkt[12:16], []byte{10, 0, 0, 1})
+		copy(pkt[16:20], []byte{10, 0, 0, 2})
+		binary.BigEndian.PutUint16(pkt[20:22], 80)
+		binary.BigEndian.PutUint16(pkt[22:24], 1234)
+		binary.BigEndian.PutUint32(pkt[24:28], seq)
+		binary.BigEndian.PutUint32(pkt[28:32], ack)
+		pkt[32] = 5 << 4
+		pkt[33] = flags
+		return pkt
+	}
+	p1 := mkTCP(1000, 10, 100, 0x10)
+	p2 := mkTCP(1100, 20, 100, 0x18)
+	if _, err := srv.WriteToUDP(p1, own.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.WriteToUDP(p2, own.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+
+	got := dev.waitForPackets(t, 2)
+	if len(got) != 2 {
+		t.Fatalf("wrote %d packets, want 2 separate packets", len(got))
+	}
+	if ack1 := binary.BigEndian.Uint32(got[0][28:32]); ack1 != 10 {
+		t.Fatalf("packet 0 ack = %d, want 10", ack1)
+	}
+	if ack2 := binary.BigEndian.Uint32(got[1][28:32]); ack2 != 20 {
+		t.Fatalf("packet 1 ack = %d, want 20", ack2)
+	}
+	own.Close()
+	dev.Close()
 }
 
 func TestForwardInboundMergesConsecutiveTCPPackets(t *testing.T) {
@@ -630,6 +845,63 @@ func TestForwardInboundCoalescedErrUnsupportedGSOFallback(t *testing.T) {
 				t.Fatal("original receive buffer was mutated during ErrUnsupportedGSO fallback")
 			}
 		})
+	}
+}
+
+type ptrRecordingWriter struct {
+	fakeTUN
+	ptrs []*byte
+}
+
+func (w *ptrRecordingWriter) WritePacket(hdr tun.Header, buf []byte) error {
+	if len(buf) > 0 {
+		w.ptrs = append(w.ptrs, &buf[0])
+	}
+	return w.fakeTUN.WritePacket(hdr, buf)
+}
+
+func TestWriteCoalescedInboundFallbackZeroCopyAndPerSegmentAccept(t *testing.T) {
+	clientAddr := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 10), Port: 51000}
+	tn := newTestServerTunnel(t, aliceSecret)
+	tn.log = discardLogger{}
+	tn.registerAuthenticatedClient(aliceSecret, "10.0.0.2", clientAddr)
+	pf := newProtocolFilter()
+
+	seg0 := ipv4UDP([4]byte{10, 0, 0, 2}, [4]byte{10, 0, 0, 1})
+	seg1 := ipv4UDP([4]byte{10, 0, 0, 9}, [4]byte{10, 0, 0, 1}) // spoofed source IP
+	seg2 := ipv4UDP([4]byte{10, 0, 0, 2}, [4]byte{10, 0, 0, 1})
+	segSize := len(seg0)
+	wire := append(append(append([]byte(nil), seg0...), seg1...), seg2...)
+	buf := make([]byte, virtioNetHdrLen+len(wire))
+	copy(buf[virtioNetHdrLen:], wire)
+
+	dev := &ptrRecordingWriter{}
+	sess, sessAssigned, resolved := tn.inboundSession(buf[virtioNetHdrLen:], clientAddr)
+	if !tn.acceptInboundResolved(buf[virtioNetHdrLen:], clientAddr, pf, sess, sessAssigned, resolved) {
+		t.Fatal("seg0 should be accepted")
+	}
+
+	tn.writeCoalescedInbound(dev, pf, buf, virtioNetHdrLen, len(wire), segSize, clientAddr, sess, sessAssigned, resolved, nil, nil, func(err error) {
+		if err != nil {
+			t.Fatalf("unexpected write error: %v", err)
+		}
+	})
+
+	got := dev.writtenPackets()
+	if len(got) != 2 {
+		t.Fatalf("wrote %d segments, want 2 (seg0 accepted, seg1 rejected, seg2 accepted)", len(got))
+	}
+	if !bytesEqual(got[0], seg0) || !bytesEqual(got[1], seg2) {
+		t.Fatal("written segments did not match original wire packets")
+	}
+	if dev.ptrs[0] != &buf[0] {
+		t.Fatal("segment 0 was copied into scratch instead of written directly from buf")
+	}
+	if dev.ptrs[1] == &buf[0] {
+		t.Fatal("segment 2 unexpectedly aliased buf[0]")
+	}
+	if !bytesEqual(buf[virtioNetHdrLen:], wire) {
+		t.Fatal("original receive buffer was mutated")
 	}
 }
 

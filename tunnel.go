@@ -691,33 +691,7 @@ func (t *tunnel) forwardOutbound(ctx context.Context, iface tun.PacketReader, se
 	}
 
 	send := func(pkts []udpPacket) []udpPacket {
-		sent, err := sender.WriteBatch(pkts)
-		if sent > len(pkts) {
-			sent = len(pkts)
-		}
-		if err == nil {
-			return pkts[sent:]
-		}
-		logWriteErr(err)
-		// Only retry transient congestion errors. A permanent error for one
-		// destination (EPERM, ENETUNREACH, EHOSTUNREACH, EMSGSIZE, EINVAL)
-		// would otherwise retry the same packet forever and stall the entire
-		// TUN device for every client in server mode.
-		if !isTransientSendError(err) {
-			return nil
-		}
-		// Copy the unsent tail so it survives the next TUN read.
-		rest := pkts[sent:]
-		if len(rest) == 0 {
-			return nil
-		}
-		out := make([]udpPacket, len(rest))
-		for i, p := range rest {
-			data := make([]byte, len(p.data))
-			copy(data, p.data)
-			out[i] = udpPacket{data: data, addr: p.addr, gso: p.gso}
-		}
-		return out
+		return sendPackets(ctx, pkts, sender.WriteBatch, logWriteErr)
 	}
 
 	const maxPendingRetries = 20
@@ -896,15 +870,17 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.PacketWriter, soc
 			gso := gsoSizeFromOOB(msgs[i].OOB[:msgs[i].NN])
 
 			// Server-mode IPv4 datagrams: resolve the session (and its
-			// assigned address) once per datagram and reuse it for every
-			// segment, instead of a map lookup per segment. All segments share
-			// this datagram's outer address by construction. A cached session
-			// can outlive an eviction by at most the remainder of this one
-			// datagram, which is safe under the current invariants (sessions
-			// are not mutated in place except for the atomic assigned address,
-			// and a live session's map entry is not removed while traffic
-			// flows). Control/non-IPv4 datagrams and client mode keep the
-			// existing per-packet path (resolved=false).
+			// assigned address) once per datagram and reuse it for the
+			// compacted super-packet, instead of a map lookup per segment.
+			// If compaction is skipped or fails, writeCoalescedInbound's
+			// per-segment fallback re-resolves sessions for segments after
+			// segment 0 so each segment is checked on its own headers. A cached
+			// session can outlive an eviction by at most the remainder of this
+			// one datagram, which is safe under the current invariants
+			// (sessions are not mutated in place except for the atomic assigned
+			// address, and a live session's map entry is not removed while
+			// traffic flows). Control/non-IPv4 datagrams and client mode keep
+			// the existing per-packet path (resolved=false).
 			sess, sessAssigned, resolved := t.inboundSession(payload, raddr)
 			// The first packet is checked here; a super-packet carries no other
 			// headers, and the split fallback below checks each segment itself.
@@ -920,10 +896,15 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.PacketWriter, soc
 				scratch = t.writeCoalescedInbound(iface, pf, buf, receiver.headroom, msgs[i].N, gso, raddr, sess, sessAssigned, resolved, gsoChecker, scratch, logWrite)
 				continue
 			}
-			// A single packet: join the run it continues, or start one. A
-			// rejected packet flushes the run and is retried, then written on
-			// its own straight from its buffer.
+			// A single packet: join the run it continues, or start one. If the
+			// GRO is empty a rejected packet cannot start a run either, so
+			// write it straight from its buffer without calling Add twice.
+			// Otherwise flush the run and retry once before writing it alone.
 			if gro.Add(buf, receiver.headroom, msgs[i].N) {
+				continue
+			}
+			if gro.Len() == 0 {
+				logWrite(iface.WritePacket(tun.Header{}, buf[:receiver.headroom+msgs[i].N]))
 				continue
 			}
 			logWrite(gro.Flush(iface))
@@ -1980,6 +1961,12 @@ func (t *tunnel) writeCoalescedInbound(
 				continue
 			}
 		}
+		if off == 0 && headroom >= virtioNetHdrLen {
+			// Segment 0 already has virtio header headroom in buf, so write it
+			// straight out without copying into scratch (matching GRO.Flush).
+			logWrite(iface.WritePacket(tun.Header{}, buf[headroom-virtioNetHdrLen:headroom+end]))
+			continue
+		}
 		if cap(scratch) < virtioNetHdrLen+len(pkt) {
 			scratch = make([]byte, virtioNetHdrLen+len(pkt))
 		}
@@ -1990,11 +1977,79 @@ func (t *tunnel) writeCoalescedInbound(
 	return scratch
 }
 
+// maxConsecutiveEINTR caps tight EINTR retries that make no forward progress
+// (sent == 0) before falling back to pending/backoff so a pathological signal
+// storm cannot spin the outbound forwarding loop forever.
+const maxConsecutiveEINTR = 16
+
+// sendPackets sends pkts via writeBatch. EINTR is retried immediately without
+// copying or backing off because the caller's read buffers have not been reused
+// yet; partial progress advances rest in place. Other transient congestion
+// errors copy the unsent tail so it survives the next TUN read.
+func sendPackets(
+	ctx context.Context,
+	pkts []udpPacket,
+	writeBatch func([]udpPacket) (int, error),
+	logWriteErr func(error),
+) []udpPacket {
+	rest := pkts
+	eintrCount := 0
+	for len(rest) > 0 {
+		sent, err := writeBatch(rest)
+		if sent < 0 {
+			sent = 0
+		} else if sent > len(rest) {
+			sent = len(rest)
+		}
+		if err == nil {
+			return rest[sent:]
+		}
+		rest = rest[sent:]
+		if errors.Is(err, syscall.EINTR) {
+			if len(rest) == 0 || isDone(ctx) {
+				return nil
+			}
+			if sent > 0 {
+				eintrCount = 0
+			} else {
+				eintrCount++
+			}
+			if eintrCount <= maxConsecutiveEINTR {
+				continue
+			}
+			// Pathological repeated EINTR without progress (17th consecutive
+			// zero-progress EINTR): fall through to copy-and-backoff via pending
+			// rather than spinning indefinitely; logWriteErr suppresses EINTR.
+		} else {
+			logWriteErr(err)
+			// Only retry transient congestion errors. A permanent error for one
+			// destination (EPERM, ENETUNREACH, EHOSTUNREACH, EMSGSIZE, EINVAL)
+			// would otherwise retry the same packet forever and stall the entire
+			// TUN device for every client in server mode.
+			if !isTransientSendError(err) {
+				return nil
+			}
+		}
+		// Copy the unsent tail so it survives the next TUN read.
+		if len(rest) == 0 {
+			return nil
+		}
+		out := make([]udpPacket, len(rest))
+		for i, p := range rest {
+			data := make([]byte, len(p.data))
+			copy(data, p.data)
+			out[i] = udpPacket{data: data, addr: p.addr, gso: p.gso}
+		}
+		return out
+	}
+	return nil
+}
+
 // isTransientSendError reports whether a sendmmsg error represents temporary
-// congestion worth retrying rather than a permanent failure for a destination.
+// congestion worth retrying with backoff rather than a permanent failure for a
+// destination. EINTR is excluded because forwardOutbound retries it immediately.
 func isTransientSendError(err error) bool {
 	return errors.Is(err, syscall.EAGAIN) ||
 		errors.Is(err, syscall.EWOULDBLOCK) ||
-		errors.Is(err, syscall.ENOBUFS) ||
-		errors.Is(err, syscall.EINTR)
+		errors.Is(err, syscall.ENOBUFS)
 }
