@@ -382,8 +382,10 @@ func TestShouldDisableGSO(t *testing.T) {
 	plain := []ipv4.Message{{}}
 	segmented := []ipv4.Message{{OOB: appendGSOSize(nil, 1420)}}
 
-	// Ordinary unsegmented EMSGSIZE/EINVAL must NOT disable GSO.
-	for _, err := range []error{unix.EMSGSIZE, unix.EINVAL} {
+	// Ordinary unsegmented EMSGSIZE/EINVAL/EIO must NOT disable GSO. A
+	// segmented EIO is how Linux rejects UDP_SEGMENT on a route whose egress
+	// device lacks NETIF_F_GSO_UDP_L4, so that must disable it.
+	for _, err := range []error{unix.EMSGSIZE, unix.EINVAL, unix.EIO} {
 		if sender.shouldDisableGSO(plain, 0, err) {
 			t.Fatalf("unsegmented %v wrongly disabled GSO", err)
 		}

@@ -176,6 +176,9 @@ func TestIsGSORejection(t *testing.T) {
 	if !isGSORejection(syscall.EOPNOTSUPP) {
 		t.Error("EOPNOTSUPP not treated as a GSO rejection")
 	}
+	if !isGSORejection(syscall.EIO) {
+		t.Error("EIO not treated as a GSO rejection")
+	}
 	if isGSORejection(net.ErrClosed) {
 		t.Error("ErrClosed wrongly treated as a GSO rejection")
 	}

@@ -116,9 +116,16 @@ func gsoUnsupportedErr(err error) bool {
 // isGSORejection reports whether err means the kernel refused the coalesced
 // datagram rather than that the connection itself failed. Such errors are
 // recoverable: fall back to one datagram per message.
+//
+// EIO is Linux's answer from udp_sendmsg when a UDP_SEGMENT send is attempted
+// on a route whose egress device lacks NETIF_F_GSO_UDP_L4. It is reported per
+// route, so it must fall back like the global "unsupported" errors; callers
+// only treat it as a rejection when the failing message actually carried a
+// UDP_SEGMENT control message.
 func isGSORejection(err error) bool {
 	return errors.Is(err, unix.EMSGSIZE) ||
 		errors.Is(err, unix.EINVAL) ||
+		errors.Is(err, unix.EIO) ||
 		errors.Is(err, unix.EOPNOTSUPP) ||
 		errors.Is(err, unix.ENOPROTOOPT)
 }
