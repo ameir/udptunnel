@@ -67,6 +67,13 @@ type tunnel struct {
 	// secret is what this client presents in client mode.
 	secret string
 
+	// androidTunSocket receives an existing TUN fd from Android's VpnService.
+	androidTunSocket string
+
+	// preferredPrefix is the tunnel address the Android VpnService already
+	// configured. The client offers it to the server as its preferred address.
+	preferredPrefix netip.Prefix
+
 	// noServerRoute disables the client's startup route to the server.
 	noServerRoute bool
 
@@ -389,24 +396,41 @@ func (t *tunnel) run(ctx context.Context) {
 	// Create a new tunnel device (requires root privileges). The device is
 	// ours rather than a library's per-packet wrapper, so a GSO super-packet
 	// crosses the kernel boundary in one read or one write.
-	iface, err := tun.Open(t.tunDevName, mtu)
-	if err != nil {
-		t.log.Fatalf("error creating tun device: %v", err)
+	var iface *tun.Device
+	var err error
+	if t.androidTunSocket != "" {
+		iface, err = tun.OpenSocket(t.androidTunSocket)
+		if err != nil {
+			t.log.Fatalf("error receiving Android tun fd: %v", err)
+		}
+	} else {
+		iface, err = tun.Open(t.tunDevName, mtu)
+		if err != nil {
+			t.log.Fatalf("error creating tun device: %v", err)
+		}
 	}
 	name := iface.Name()
 	t.tunDev = name
-	t.log.Printf("created tun device: %v (mtu %d)", name, mtu)
+	if t.androidTunSocket != "" {
+		t.log.Printf("using Android VpnService tun fd (mtu %d)", mtu)
+	} else {
+		t.log.Printf("created tun device: %v (mtu %d)", name, mtu)
+	}
 	defer iface.Close()
 
 	// Setup Linux IP properties. The server knows its address up front and
 	// applies it now. A client learns its address from the server, so its
 	// device comes up without one and applyAssignedAddress adds it later.
-	if err := exec.Command("ip", "link", "set", "dev", name, "up").Run(); err != nil {
-		t.log.Fatalf("ip link error: %v", err)
-	}
-	if addr := t.localAddrPrefix(t.tunNetwork); addr != "" {
-		if err := t.addTunnelAddress(name, addr); err != nil {
-			t.log.Fatalf("ip addr error: %v", err)
+	// Android's VpnService already brought its device up and gave it an
+	// address before the daemon received the fd, so skip the ip commands.
+	if t.androidTunSocket == "" {
+		if err := exec.Command("ip", "link", "set", "dev", name, "up").Run(); err != nil {
+			t.log.Fatalf("ip link error: %v", err)
+		}
+		if addr := t.localAddrPrefix(t.tunNetwork); addr != "" {
+			if err := t.addTunnelAddress(name, addr); err != nil {
+				t.log.Fatalf("ip addr error: %v", err)
+			}
 		}
 	}
 
@@ -489,7 +513,7 @@ func (t *tunnel) run(ctx context.Context) {
 		// Pin the server to the path it currently uses, so that replacing the
 		// default route with this tunnel later does not send the outer UDP
 		// packets into the tunnel and loop it.
-		if !t.noServerRoute {
+		if !t.noServerRoute && t.androidTunSocket == "" {
 			pinned, err := t.pinServerRoute(raddr.IP)
 			if err != nil {
 				// Without the pin, replacing the default route with the
@@ -523,6 +547,12 @@ func (t *tunnel) run(ctx context.Context) {
 			// adopting a changed address is what keeps the tunnel working
 			// without a manual client restart.
 			var current netip.Prefix
+			if t.androidTunSocket != "" && t.preferredPrefix.IsValid() {
+				// Android already gave the VPN interface this address, so offer it
+				// as the preferred address in the first challenge reply.
+				current = t.preferredPrefix
+				assigned = true
+			}
 
 			ack := newAckWatch(ackTimeout, beatInterval)
 			defer ack.stop()
@@ -588,11 +618,28 @@ func (t *tunnel) run(ctx context.Context) {
 				case prefix := <-t.assignCh:
 					ack.replied()
 					t.setAuthNonce("")
-					// The address is applied here because "ip addr add" blocks,
-					// and this goroutine is the only one allowed to block.
-					if !assignmentChanged(assigned, current, prefix) {
+					changed := assignmentChanged(assigned, current, prefix)
+					if t.androidTunSocket != "" {
+						t.applyLocalAddr(prefix.Addr().String())
+						if changed && assigned {
+							t.log.Printf("warning: server assigned %s but Android VPN interface has %s", prefix, current)
+						}
+						if !changed {
+							continue
+						}
+						if !assigned {
+							resetTimer(beatInterval)
+						}
+						current, assigned = prefix, true
+						t.log.Printf("server assigned tunnel address %s (Android VPN interface is fixed)", prefix)
+						request = "heartbeat"
 						continue
 					}
+					if !changed {
+						continue
+					}
+					// The address is applied here because "ip addr add" blocks,
+					// and this goroutine is the only one allowed to block.
 					if err := t.applyAssignment(name, assigned, current, prefix); err != nil {
 						fail("ip addr error applying assigned address %s: %v", prefix, err)
 						return
@@ -847,6 +894,14 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.PacketWriter, soc
 	// cannot accept a super-packet's GSO type (e.g. UDP_L4 on pre-6.2 kernels),
 	// keeping buf intact for the per-packet fallback with zero extra copies.
 	gsoChecker, _ := iface.(gsoSupporter)
+	// GRO.Flush writes a GSO super-packet. If the device cannot accept GSO
+	// (Android VpnService's plain TUN), coalescing would make every write
+	// fail with ErrUnsupportedGSO and drop the packets, so skip GRO entirely.
+	groSupported := true
+	if gsoChecker != nil && !gsoChecker.SupportsGSO(tun.GSOTCPv4) &&
+		!gsoChecker.SupportsGSO(tun.GSOUDPv4) {
+		groSupported = false
+	}
 
 	// Read and write errors are throttled: a failing socket or a datagram the
 	// device rejects must not turn into a log line per packet.
@@ -905,6 +960,10 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.PacketWriter, soc
 			// GRO is empty a rejected packet cannot start a run either, so
 			// write it straight from its buffer without calling Add twice.
 			// Otherwise flush the run and retry once before writing it alone.
+			if !groSupported {
+				logWrite(iface.WritePacket(tun.Header{}, buf[:receiver.headroom+msgs[i].N]))
+				continue
+			}
 			if gro.Add(buf, receiver.headroom, msgs[i].N) {
 				continue
 			}

@@ -916,3 +916,79 @@ func bytesEqual(a, b []byte) bool {
 	}
 	return true
 }
+
+// plainNoGSOWriter models Android VpnService's TUN fd: raw IP, no
+// IFF_VNET_HDR, so any virtio GSO super-packet is rejected.
+type plainNoGSOWriter struct {
+	fakeTUN
+}
+
+func (w *plainNoGSOWriter) SupportsGSO(_ uint8) bool { return false }
+func (w *plainNoGSOWriter) WritePacket(hdr tun.Header, buf []byte) error {
+	if hdr.GSOType != tun.GSONone {
+		return tun.ErrUnsupportedGSO
+	}
+	return w.fakeTUN.WritePacket(hdr, buf)
+}
+
+// TestForwardInboundPlainTUNDeliversTCPRun ensures consecutive TCP data
+// packets all reach a plain (non-GSO) TUN device such as Android VpnService's.
+// Before the groSupported guard, GRO.Flush emitted a GSOTCPv4 super-packet
+// that the device rejected, collapsing download throughput to a few hundred
+// Kbit/s while upload (pure ACKs) stayed fast.
+func TestForwardInboundPlainTUNDeliversTCPRun(t *testing.T) {
+	srv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	own, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer own.Close()
+
+	tn := &tunnel{log: discardLogger{}, enableGsoGro: true}
+	tn.setServerAddr(srv.LocalAddr().(*net.UDPAddr))
+	dev := &plainNoGSOWriter{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go tn.forwardInbound(ctx, dev, own, newProtocolFilter())
+
+	mkTCP := func(seq uint32, payLen int, flags byte) []byte {
+		pkt := make([]byte, 40+payLen)
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[8] = 64
+		pkt[9] = tcp
+		copy(pkt[12:16], []byte{10, 0, 0, 1})
+		copy(pkt[16:20], []byte{10, 0, 0, 2})
+		binary.BigEndian.PutUint16(pkt[20:22], 80)
+		binary.BigEndian.PutUint16(pkt[22:24], 1234)
+		binary.BigEndian.PutUint32(pkt[24:28], seq)
+		pkt[32] = 5 << 4
+		pkt[33] = flags
+		return pkt
+	}
+	want := [][]byte{
+		mkTCP(1000, 1380, 0x10),
+		mkTCP(2380, 1380, 0x10),
+		mkTCP(3760, 1380, 0x18),
+	}
+	for _, p := range want {
+		if _, err := srv.WriteToUDP(p, own.LocalAddr().(*net.UDPAddr)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := dev.waitForPackets(t, len(want))
+	if len(got) != len(want) {
+		t.Fatalf("wrote %d packets, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !bytesEqual(got[i], want[i]) {
+			t.Fatalf("packet %d differs from the original wire packet", i)
+		}
+	}
+}
