@@ -129,17 +129,35 @@ iptables -t nat -A POSTROUTING -o "${TUN_DEV}" -j MASQUERADE
 # directions from the tunnel device's MTU, idempotently: the script runs on
 # every boot and re-run through LuCI.
 #
-# Insert at position 1 rather than append, so the newest rule always wins. If
-# the MTU changed between runs, the -C check for the new MSS fails and the new
-# rule is inserted ahead of the stale one; once the new MSS is present the
-# check succeeds and a re-run adds nothing. Bumping the MSS upwards is
-# acceptable, so no tcpmss range guard is needed.
+# Delete any stale TCPMSS rule for this direction/device with a different MSS
+# before appending: TCPMSS is a non-terminating target (later rules overwrite
+# earlier ones), so inserting at position 1 would let a stale rule further down
+# win, and checking only with -C would skip re-adding after an A->B->A MTU
+# change. Bumping the MSS upwards is acceptable, so no tcpmss range guard is
+# needed.
 TUN_MTU="$(cat "/sys/class/net/${TUN_DEV}/mtu" 2>/dev/null || echo 1420)"
 TUN_MSS=$((TUN_MTU - 40))
 for mangle_dir in -o -i; do
+    stale_mss="$(iptables -t mangle -S FORWARD 2>/dev/null \
+        | awk -v d="$mangle_dir" -v dev="$TUN_DEV" '
+            $1 == "-A" && $2 == "FORWARD" {
+                dir_ok = 0; tcpmss = 0; mss = ""
+                for (i = 3; i <= NF; i++) {
+                    if ($i == d && $(i + 1) == dev) dir_ok = 1
+                    if ($i == "TCPMSS" && $(i - 1) == "-j") tcpmss = 1
+                    if ($i == "--set-mss") mss = $(i + 1)
+                }
+                if (dir_ok && tcpmss && mss != "") print mss
+            }')"
+    for old_mss in $stale_mss; do
+        if [ "$old_mss" != "${TUN_MSS}" ]; then
+            iptables -t mangle -D FORWARD "$mangle_dir" "${TUN_DEV}" \
+                -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "${old_mss}" 2>/dev/null || true
+        fi
+    done
     if ! iptables -t mangle -C FORWARD "$mangle_dir" "${TUN_DEV}" \
         -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "${TUN_MSS}" 2>/dev/null; then
-        iptables -t mangle -I FORWARD 1 "$mangle_dir" "${TUN_DEV}" \
+        iptables -t mangle -A FORWARD "$mangle_dir" "${TUN_DEV}" \
             -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "${TUN_MSS}"
     fi
 done

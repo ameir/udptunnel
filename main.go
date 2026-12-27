@@ -286,7 +286,11 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		}
 	}
 	if !plan.serverMode && config.TunnelAddress != "" {
-		logger.Printf("client preferred TunnelAddress %s", config.TunnelAddress)
+		if config.AndroidTunSocket != "" {
+			logger.Printf("client preferred TunnelAddress %s", config.TunnelAddress)
+		} else {
+			logger.Printf("ignoring TunnelAddress %q in client mode: the server assigns the client address", config.TunnelAddress)
+		}
 	}
 
 	tunn = &tunnel{

@@ -50,6 +50,16 @@ func OpenSocket(socketName string) (*Device, error) {
 		return nil, fmt.Errorf("receiving tun fd: %w", err)
 	}
 	if oobFlags&unix.MSG_CTRUNC != 0 {
+		// Linux may still have installed fds that fit before truncation.
+		if msgs, parseErr := unix.ParseSocketControlMessage(oob[:oobn]); parseErr == nil {
+			for i := range msgs {
+				if fds, err := unix.ParseUnixRights(&msgs[i]); err == nil {
+					for _, extra := range fds {
+						unix.Close(extra)
+					}
+				}
+			}
+		}
 		return nil, errors.New("tun: control message truncated before the fd was received")
 	}
 	if oobn == 0 {
