@@ -53,6 +53,11 @@ type udpBatchSender struct {
 
 	gso        *gsoCoalescer
 	gsoEnabled bool
+
+	// logf, when non-nil, reports state changes such as the one-time GSO
+	// fallback to unbatched sends. It is set by the tunnel; tests may leave
+	// it nil.
+	logf func(format string, args ...interface{})
 }
 
 func newUDPBatchSender(conn *net.UDPConn, gso bool) *udpBatchSender {
@@ -124,7 +129,7 @@ func (s *udpBatchSender) WriteBatch(packets []udpPacket) (int, error) {
 			// EMSGSIZE/EINVAL on an ordinary unsegmented datagram must not
 			// permanently turn off GSO for the whole process.
 			if s.gsoEnabled && s.shouldDisableGSO(msgs, sentMsgs, err) {
-				s.gsoEnabled = false
+				s.disableGSO(err)
 				return s.writeUnbatched(packets, sentPkts)
 			}
 			return sentPkts, err
@@ -134,6 +139,19 @@ func (s *udpBatchSender) WriteBatch(packets []udpPacket) (int, error) {
 		}
 	}
 	return sentPkts, nil
+}
+
+// disableGSO turns segmentation off for this sender for good and reports the
+// reason, so a silent fallback to the slower unbatched path is visible in the
+// daemon log. It is called at most once per sender (gsoEnabled is cleared).
+func (s *udpBatchSender) disableGSO(err error) {
+	if !s.gsoEnabled {
+		return
+	}
+	s.gsoEnabled = false
+	if s.logf != nil {
+		s.logf("UDP_SEGMENT rejected, disabling GSO for this socket: %v", err)
+	}
 }
 
 // shouldDisableGSO reports whether err on msgs[failIdx] indicates that UDP

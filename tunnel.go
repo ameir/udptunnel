@@ -493,6 +493,7 @@ func (t *tunnel) run(ctx context.Context) {
 		}
 	}
 	udpSender := newUDPBatchSender(sock, gsoEnabled)
+	udpSender.logf = t.log.Printf
 	t.replyTo = sock
 
 	// TODO(dsnet): We should drop root privileges at this point since the

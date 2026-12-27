@@ -117,11 +117,19 @@ func gsoUnsupportedErr(err error) bool {
 // datagram rather than that the connection itself failed. Such errors are
 // recoverable: fall back to one datagram per message.
 //
-// EIO is Linux's answer from udp_sendmsg when a UDP_SEGMENT send is attempted
-// on a route whose egress device lacks NETIF_F_GSO_UDP_L4. It is reported per
-// route, so it must fall back like the global "unsupported" errors; callers
-// only treat it as a rejection when the failing message actually carried a
-// UDP_SEGMENT control message.
+// EIO is Linux's answer from udp_send_skb when a UDP_SEGMENT send can't be
+// built as a checksum-partial skb: __ip_append_data only sets CHECKSUM_PARTIAL
+// when the route's egress device advertises NETIF_F_HW_CSUM or NETIF_F_IP_CSUM
+// (ip_output.c), and udp_send_skb rejects a GSO skb whose ip_summed is not
+// CHECKSUM_PARTIAL with -EIO. Note it is the *checksum* feature, not
+// NETIF_F_GSO_UDP_L4, that gates this: a TUN with IFF_VNET_HDR and
+// TUN_F_CSUM accepts UDP_SEGMENT without advertising any GSO feature, because
+// the kernel software-segments an unsupported GSO skb in validate_xmit_skb.
+// A plain TUN (no IFF_VNET_HDR / no TUN_F_CSUM) cannot provide
+// CHECKSUM_PARTIAL, so a UDP_SEGMENT send routed out that device fails with
+// EIO. It is reported per route, so it must fall back like the global
+// "unsupported" errors; callers only treat it as a rejection when the failing
+// message actually carried a UDP_SEGMENT control message.
 func isGSORejection(err error) bool {
 	return errors.Is(err, unix.EMSGSIZE) ||
 		errors.Is(err, unix.EINVAL) ||

@@ -8,9 +8,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -692,5 +694,28 @@ func TestWriteBatchSplitsBuiltSuperPacketOnGSORejection(t *testing.T) {
 		if buf[0] != byte(0xB0+i) {
 			t.Fatalf("segment %d starts with %#x, want %#x", i, buf[0], byte(0xB0+i))
 		}
+	}
+}
+
+// TestDisableGSOLogsOnce checks that the one-time fallback to unbatched sends
+// is reported so an operator can see GSO was disabled by the kernel.
+func TestDisableGSOLogsOnce(t *testing.T) {
+	conn := listenUDPTestSocket(t)
+	defer conn.Close()
+	sender := newUDPBatchSender(conn, true)
+	var lines []string
+	sender.logf = func(format string, args ...interface{}) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	sender.disableGSO(unix.EIO)
+	sender.disableGSO(unix.EIO)
+	if sender.gsoEnabled {
+		t.Fatal("GSO still enabled after disableGSO")
+	}
+	if len(lines) != 1 {
+		t.Fatalf("logged %d lines, want 1: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], "disabling GSO") || !strings.Contains(lines[0], "input/output error") {
+		t.Fatalf("unexpected log line: %q", lines[0])
 	}
 }

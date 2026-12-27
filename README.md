@@ -394,9 +394,12 @@ every 30 seconds for packets it rejected.
   from ~4.7 Gbit/s to ~1.3 Gbit/s, about 3.6x slower at both 1 and 4
   streams, because the syscall count rather than the byte count dominates the
   datapath. OpenWrt kernels may lack UDP_SEGMENT or UDP_GRO; the daemon logs
-  `UDP_GRO unavailable` if receive offload cannot be enabled, and falls back to
-  ordinary datagrams when a coalesced send is rejected, so an unsupported
-  kernel degrades safely. Only set
+  `UDP_GRO unavailable` if receive offload cannot be enabled, and logs
+  `UDP_SEGMENT rejected, disabling GSO for this socket` when a coalesced send
+  is rejected and it falls back to ordinary datagrams, so an unsupported
+  kernel degrades safely and visibly. A common rejection is `EIO` on a route
+  whose egress device lacks checksum offload (see
+  [EIO on UDP_SEGMENT](#eio-on-udp_segment) in `docs/BENCHMARKS.md`). Only set
   `EnableGsoGro` to `false` if you hit a kernel or middlebox that rejects the offloads
   while the automatic fallback is not working. Keep the default 1420-byte MTU:
   1472 is the largest value that fits a 1500-byte path, and the gain from it is

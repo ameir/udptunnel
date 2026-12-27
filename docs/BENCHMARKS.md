@@ -281,6 +281,81 @@ in the README. The router script in `scripts/router/` also sets `fq` + `bbr` at
 runtime on the router, but that is for traffic the router terminates; it does
 not change the numbers above, which come from BBR on the two tunnel endpoints.
 
+## Test-harness artifacts: GSO EIO and egress txqueuelen
+
+Two artifacts of a synthetic client harness can be mistaken for tunnel
+behaviour. Both were reproduced and fixed in the harness used for the
+high-latency runs.
+
+### EIO on UDP_SEGMENT
+
+A UDP_SEGMENT super-packet is built by the kernel only when the route's egress
+device advertises checksum offload (`NETIF_F_HW_CSUM` or `NETIF_F_IP_CSUM`):
+`__ip_append_data()` sets `CHECKSUM_PARTIAL` only then, and
+`udp_send_skb()` returns **EIO** for a GSO skb whose `ip_summed` is not
+`CHECKSUM_PARTIAL`. A plain TUN device (no `IFF_VNET_HDR`, no `TUNSETOFFLOAD`)
+has neither, so any `UDP_SEGMENT` send routed out that device fails with EIO,
+even though the peer or the rest of the path supports it. Before the sender
+classified EIO as a recoverable GSO rejection this dropped every coalesced
+super-packet and collapsed upload to ~87 Kbit/s; it now logs
+`UDP_SEGMENT rejected, disabling GSO for this socket: ... input/output error`
+once and falls back to unbatched sends for that socket.
+
+What actually gates it is checksum offload, not the GSO feature: a TUN opened
+with `IFF_VNET_HDR` and `TUNSETOFFLOAD` carrying only `TUN_F_CSUM` (no
+`TUN_F_USO4`/`USO6`, no TSO) accepts `UDP_SEGMENT`, and the kernel's
+`validate_xmit_skb()` software-segments the skb before handing it to userspace.
+Verified directly: a `UDP_SEGMENT` send over a bare TUN returns EIO, while the
+same send over a vnet TUN with `TUN_F_CSUM` succeeds and the three segments
+arrive as separate packets with `VIRTIO_NET_HDR_F_NEEDS_CSUM` set. The
+daemon's own TUN is created with `IFF_VNET_HDR` and `TUNSETOFFLOAD` including
+`TUN_F_CSUM`, so a normal client whose outer UDP egresses through its own TUN
+is not affected; the failure appears when the outer UDP exits via another
+device that lacks checksum offload (a relay TUN in a benchmark harness, or an
+unusual bridge/tunnel setup).
+
+### Egress txqueuelen
+
+A TUN device defaults to `txqueuelen` 500. When the harness relayed guest
+traffic through a bare TUN (`tunout`), fast upload bursts overflowed that
+500-packet queue and the guest's outer packets were dropped before reaching
+the WAN: guest `Tcp RetransSegs` exactly matched `tunout` TX `dropped` (for
+example 1742 and 1742 in one run), while the qdisc itself reported zero drops.
+Raising `txqueuelen` to 10000 eliminated the drops and the retransmits:
+
+| Upload, 10 s | `txqueuelen` 500 | `txqueuelen` 10000 |
+| ------------ | ---------------: | -----------------: |
+| Throughput (receiver) | 41–50 Mbit/s | 96.8 Mbit/s |
+| Retransmits | 1.7k–3k | 24 |
+| `tunout` TX dropped | 1.7k–3k | 0 |
+
+The same sizing applies to real egress interfaces on high-RTT paths; default
+queue lengths sized for LAN traffic can overflow under UDP bursts.
+
+With a checksum-offload-capable (`IFF_VNET_HDR` + `TUN_F_CSUM`) egress TUN
+and `txqueuelen` 10000, GSO is genuinely exercised end to end. Interleaved
+12 s single-stream trials on the same path (receiver Mbit/s; raw is direct to
+the VPS):
+
+| Round | Mode | Upload | Upload retrans | Download |
+| ----: | ---- | -----: | -------------: | -------: |
+| 1 | raw | 44.8 | 0 | 130 |
+| 1 | GSO-on | 82.4 | 0 | 107 |
+| 1 | GSO-off | 50.6 | 6622 | 107 |
+| 2 | GSO-off | 101 | 1279 | 104 |
+| 2 | GSO-on | 59.7 | 0 | 102 |
+| 2 | raw | 8.6 | 0 | 119 |
+| 3 | raw | 82.9 | 0 | 111 |
+| 3 | GSO-on | 80.8 | 0 | 100 |
+| 3 | GSO-off | 45.5 | 1823 | 99.2 |
+
+The raw leg had two unrelated dips; ignoring those, GSO-on upload ranged 60–82
+Mbit/s with **zero retransmits in all three rounds**, while GSO-off was 46–101
+Mbit/s with 1.3k–6.6k retransmits. Download was ~100–107 Mbit/s in all tunnel
+modes with zero retransmits. (The harness relay is a single-process userspace
+relay with per-packet copies, so these absolute numbers test the mode
+comparison, not the daemon's own ceiling.)
+
 ## Method and environment
 
 - **Topology:** two rootless Podman containers on one dedicated 8-thread
