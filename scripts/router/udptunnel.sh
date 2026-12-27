@@ -76,7 +76,7 @@ EOF
 # terminates uses this setting; the BBR that helps a tunnel belongs on the two
 # endpoints that terminate the TCP flow (the VPS and the clients behind it).
 modprobe tcp_bbr || true
-sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr || true
+sysctl -w net.core.default_qdisc=fq_codel net.ipv4.tcp_congestion_control=bbr || true
 echo "congestion control: $(cat /proc/sys/net/ipv4/tcp_congestion_control), qdisc: $(cat /proc/sys/net/core/default_qdisc)"
 
 # The router's default TCP autotuning ceiling is ~256 KiB, which on a high-RTT

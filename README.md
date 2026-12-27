@@ -269,9 +269,15 @@ field names are ignored rather than rejected, so check the daemon's
 * `TunnelDevice`: Optional TUN device name. The kernel chooses a name when
   omitted.
 * `TunnelAddress`: The private IPv4 address of the server's tunnel device.
-  Required in server mode, ignored in client mode (a warning is logged if it
-  is set there). It must be a host address inside `TunnelNetwork`, not the
-  network or broadcast address.
+  Required in server mode and must be a host address inside `TunnelNetwork`,
+  not the network or broadcast address. In client mode it is optional and may
+  be an IPv4 CIDR such as `"10.10.10.2/24"`; the client offers that address as
+  its preferred address in the auth challenge, which Android's VpnService mode
+  uses to match the address already configured on the VPN interface.
+* `AndroidTunSocket`: Optional Android-only client field. When set, the client
+  receives an existing TUN file descriptor over the named abstract Unix socket
+  instead of opening `/dev/net/tun`, and skips all `ip` commands. Used by the
+  Flutter VpnService frontend; leave unset on routers and Linux hosts.
 * `TunnelNetwork`: The IPv4 subnet (CIDR) the server allocates client addresses
   from, such as `"10.0.0.0/24"`. The server address must be inside it, and the
   prefix must be between `/8` and `/30` so there is room for the network

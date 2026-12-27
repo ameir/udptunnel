@@ -15,3 +15,6 @@ dist/
 # Python bytecode from the benchmark helper.
 __pycache__/
 *.pyc
+
+# Android frontend (self-contained, gitignored by request).
+/android-app/

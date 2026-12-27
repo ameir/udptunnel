@@ -103,5 +103,8 @@ func (d *Device) Close() error { return d.file.Close() }
 // buffers in place can check this first to avoid mutating a buffer they would
 // need intact for a per-packet fallback.
 func (d *Device) SupportsGSO(gsoType uint8) bool {
+	if d.plain {
+		return false
+	}
 	return gsoType != GSOUDPv4 || d.uso
 }

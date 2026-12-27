@@ -1,0 +1,77 @@
+//go:build linux
+
+package tun
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+// OpenSocket receives an already-open TUN file descriptor over a Unix socket.
+// It is used on Android, where VpnService creates and configures the tunnel
+// while the daemon runs as an unprivileged app process. The fd has no
+// IFF_VNET_HDR, so the device operates in plain packet mode without GSO.
+func OpenSocket(socketName string) (*Device, error) {
+	if socketName == "" {
+		return nil, errors.New("tun: empty socket name")
+	}
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{
+		Name: "@" + socketName,
+		Net:  "unix",
+	})
+	if err != nil {
+		// Filesystem-namespaced LocalSocket fallback.
+		conn, err = net.DialUnix("unix", nil, &net.UnixAddr{
+			Name: socketName,
+			Net:  "unix",
+		})
+	}
+	if err != nil {
+		return nil, fmt.Errorf("connecting to tun fd socket %q: %w", socketName, err)
+	}
+	defer conn.Close()
+
+	buf := make([]byte, 1)
+	oob := make([]byte, unix.CmsgSpace(4))
+	_, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
+	if err != nil {
+		return nil, fmt.Errorf("receiving tun fd: %w", err)
+	}
+	if oobn == 0 {
+		return nil, errors.New("tun: no file descriptor received")
+	}
+	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
+	if err != nil {
+		return nil, fmt.Errorf("parsing tun fd control message: %w", err)
+	}
+	fd := -1
+	for i := range msgs {
+		fds, err := unix.ParseUnixRights(&msgs[i])
+		if err == nil && len(fds) > 0 {
+			fd = fds[0]
+			break
+		}
+	}
+	if fd < 0 {
+		return nil, errors.New("tun: control message carried no fd")
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		unix.Close(fd)
+		return nil, fmt.Errorf("setting tun fd non-blocking: %w", err)
+	}
+	file := os.NewFile(uintptr(fd), "android-tun")
+	if file == nil {
+		unix.Close(fd)
+		return nil, errors.New("creating the tun device file")
+	}
+	return &Device{
+		file:    file,
+		name:    "android-tun",
+		readBuf: make([]byte, HeaderLen+MaxPacket),
+		plain:   true,
+	}, nil
+}

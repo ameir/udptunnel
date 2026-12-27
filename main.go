@@ -115,6 +115,12 @@ type TunnelConfig struct {
 	// This field is required in client mode and ignored in server mode.
 	Secret string `json:",omitempty"`
 
+	// AndroidTunSocket, when set on a client, receives an existing TUN file
+	// descriptor over the named abstract Unix socket instead of opening
+	// /dev/net/tun. The Android VpnService owns the interface setup then, so
+	// the daemon skips all "ip" commands. Only for Android clients.
+	AndroidTunSocket string `json:",omitempty"`
+
 	// NoServerRoute disables the client's startup route to the server. By
 	// default the client pins the server's public address to the path the
 	// kernel currently uses for it ("ip route get"), so that later routing all
@@ -273,9 +279,7 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		}
 	}
 	if !plan.serverMode && config.TunnelAddress != "" {
-		// The server owns the address pool, so a client cannot choose its own
-		// address. Say so rather than silently ignoring a configured value.
-		logger.Printf("ignoring TunnelAddress %s: the server assigns client addresses", config.TunnelAddress)
+		logger.Printf("client preferred TunnelAddress %s", config.TunnelAddress)
 	}
 
 	tunn = &tunnel{
@@ -289,6 +293,8 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 		enableGsoGro:      config.EnableGsoGro,
 		secret:            config.Secret,
 		noServerRoute:     config.NoServerRoute,
+		androidTunSocket:  config.AndroidTunSocket,
+		preferredPrefix:   plan.clientPrefix,
 		log:               logger,
 	}
 	if plan.serverMode {
@@ -315,6 +321,7 @@ type configPlan struct {
 	serverMode   bool
 	beatInterval time.Duration
 	network      netip.Prefix // server mode only
+	clientPrefix netip.Prefix // client mode only, preferred tunnel address
 }
 
 // planConfig validates a decoded TunnelConfig and returns the derived settings.
@@ -355,6 +362,13 @@ func planConfig(config *TunnelConfig) (configPlan, error) {
 		}
 		if _, err := validateSecret(config.Secret); err != nil {
 			return configPlan{}, fmt.Errorf("invalid Secret: %v", err)
+		}
+		if config.TunnelAddress != "" {
+			pref, err := netip.ParsePrefix(config.TunnelAddress)
+			if err != nil || !pref.Addr().Is4() {
+				return configPlan{}, fmt.Errorf("client TunnelAddress must be an IPv4 CIDR such as 10.10.10.2/24")
+			}
+			plan.clientPrefix = pref
 		}
 		// HeartbeatInterval only applies to the client. A server ignores it, so
 		// an out-of-range value left in a shared config must not block startup.

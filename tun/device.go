@@ -132,6 +132,9 @@ type Device struct {
 	// uso reports whether the kernel accepted the UDP segmentation offload.
 	// Without it a UDP_L4 GSO super-packet cannot be written to the device.
 	uso bool
+	// plain is set for a TUN fd that Android's VpnService created without
+	// IFF_VNET_HDR. Packets are raw IP with no virtio header and no GSO.
+	plain bool
 }
 
 // ErrUnsupportedGSO reports that the device cannot take a super-packet of this
@@ -144,6 +147,13 @@ var ErrUnsupportedGSO = errors.New("tun device does not support this GSO type")
 func (d *Device) ReadPacket() (Header, []byte, error) {
 	if d.file == nil {
 		return Header{}, nil, errors.New("tun: no device; TUN devices are only supported on Linux")
+	}
+	if d.plain {
+		n, err := d.file.Read(d.readBuf[HeaderLen:])
+		if err != nil {
+			return Header{}, nil, err
+		}
+		return Header{}, d.readBuf[HeaderLen : HeaderLen+n], nil
 	}
 	n, err := d.file.Read(d.readBuf)
 	if err != nil {
@@ -170,6 +180,13 @@ func (d *Device) WritePacket(hdr Header, buf []byte) error {
 	}
 	if len(buf) < HeaderLen {
 		return fmt.Errorf("tun write buffer of %d bytes is shorter than the virtio header", len(buf))
+	}
+	if d.plain {
+		if hdr.GSOType != GSONone {
+			return ErrUnsupportedGSO
+		}
+		_, err := d.file.Write(buf[HeaderLen:])
+		return err
 	}
 	hdr.encode(buf)
 	_, err := d.file.Write(buf)
