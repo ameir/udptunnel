@@ -462,12 +462,16 @@ qdisc for pacing.
 
 The router script in [`scripts/router/`](scripts/router/) applies this at
 runtime on the router itself, next to its `modprobe tun`, so it needs no sysctl
-files of its own. It does not persist the setting across a reboot, and it does
-not probe for BBR support: it runs `modprobe tcp_bbr` (ignoring failure, since
-the module may be built in), then
-`sysctl -w net.ipv4.tcp_congestion_control=bbr || true`, and logs whatever value
-the kernel ended up with. On a kernel without `tcp_bbr` both steps fail quietly
-and the log shows a `cubic` line — the install still succeeds, and no forwarded
+files of its own. It sets the qdisc to `fq_codel` and the congestion control to
+`bbr` in the same `sysctl -w` call: `fq_codel` is one of the pacing-capable
+qdiscs BBR accepts, and it is the default on most of these router images
+already, so the script does not have to load the separate `fq` module. It does
+not persist the setting across a reboot, and it does not probe for BBR
+support: it runs `modprobe tcp_bbr` (ignoring failure, since the module may be
+built in), then `sysctl -w net.core.default_qdisc=fq_codel
+net.ipv4.tcp_congestion_control=bbr || true`, and logs whatever values the
+kernel ended up with. On a kernel without `tcp_bbr` both steps fail quietly and
+the log shows a `cubic` line — the install still succeeds, and no forwarded
 traffic is affected either way (see below).
 
 BBR is a TCP setting, so it only affects TCP connections that **terminate on

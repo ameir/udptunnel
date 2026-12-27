@@ -7,9 +7,14 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+// tunFdRecvTimeout bounds how long OpenSocket waits for the VpnService side to
+// send the fd, so a stalled peer cannot block daemon startup forever.
+const tunFdRecvTimeout = 10 * time.Second
 
 // OpenSocket receives an already-open TUN file descriptor over a Unix socket.
 // It is used on Android, where VpnService creates and configures the tunnel
@@ -35,11 +40,17 @@ func OpenSocket(socketName string) (*Device, error) {
 	}
 	defer conn.Close()
 
+	if err := conn.SetReadDeadline(time.Now().Add(tunFdRecvTimeout)); err != nil {
+		return nil, fmt.Errorf("setting tun fd read deadline: %w", err)
+	}
 	buf := make([]byte, 1)
 	oob := make([]byte, unix.CmsgSpace(4))
-	_, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
+	_, oobn, oobFlags, _, err := conn.ReadMsgUnix(buf, oob)
 	if err != nil {
 		return nil, fmt.Errorf("receiving tun fd: %w", err)
+	}
+	if oobFlags&unix.MSG_CTRUNC != 0 {
+		return nil, errors.New("tun: control message truncated before the fd was received")
 	}
 	if oobn == 0 {
 		return nil, errors.New("tun: no file descriptor received")
@@ -51,14 +62,28 @@ func OpenSocket(socketName string) (*Device, error) {
 	fd := -1
 	for i := range msgs {
 		fds, err := unix.ParseUnixRights(&msgs[i])
-		if err == nil && len(fds) > 0 {
+		if err != nil || len(fds) == 0 {
+			continue
+		}
+		if fd < 0 {
 			fd = fds[0]
-			break
+			// Close any extra fds the peer sent; only one is used.
+			for _, extra := range fds[1:] {
+				unix.Close(extra)
+			}
+			continue
+		}
+		// A later control message is not needed, so close its fds too.
+		for _, extra := range fds {
+			unix.Close(extra)
 		}
 	}
 	if fd < 0 {
 		return nil, errors.New("tun: control message carried no fd")
 	}
+	// ReadMsgUnix does not expose MSG_CMSG_CLOEXEC, so set it explicitly to
+	// keep the fd from leaking into an exec'd child (e.g. the "ip" helper).
+	unix.CloseOnExec(fd)
 	if err := unix.SetNonblock(fd, true); err != nil {
 		unix.Close(fd)
 		return nil, fmt.Errorf("setting tun fd non-blocking: %w", err)

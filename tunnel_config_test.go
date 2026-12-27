@@ -240,6 +240,7 @@ func TestPlanConfig(t *testing.T) {
 		name       string
 		config     TunnelConfig
 		serverMode bool
+		wantPrefix string
 		wantErr    bool
 	}{
 		{
@@ -403,6 +404,43 @@ func TestPlanConfig(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			// Regression: a malformed TunnelAddress in an ordinary client config
+			// used to abort startup for a field the client never uses. The
+			// server owns the address pool; the value is logged and ignored.
+			name: "client ignores a malformed TunnelAddress",
+			config: TunnelConfig{
+				Server:        "example.com:8000",
+				Secret:        aliceSecret,
+				TunnelAddress: "not-a-cidr",
+			},
+			serverMode: false,
+		},
+		{
+			// An Android client's TunnelAddress is the CIDR already configured
+			// on the VpnService interface, offered as its preferred address.
+			name: "Android client accepts a valid TunnelAddress CIDR",
+			config: TunnelConfig{
+				Server:           "example.com:8000",
+				Secret:           aliceSecret,
+				TunnelAddress:    "10.10.10.2/24",
+				AndroidTunSocket: "com.example.vpn.tun",
+			},
+			serverMode: false,
+			wantPrefix: "10.10.10.2/24",
+		},
+		{
+			// Without a valid CIDR there is nothing to configure or offer, so an
+			// Android client rejects it instead of silently ignoring it.
+			name: "Android client rejects a malformed TunnelAddress",
+			config: TunnelConfig{
+				Server:           "example.com:8000",
+				Secret:           aliceSecret,
+				TunnelAddress:    "10.10.10.2",
+				AndroidTunSocket: "com.example.vpn.tun",
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -416,6 +454,9 @@ func TestPlanConfig(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("planConfig(%+v): %v", tt.config, err)
+			}
+			if tt.wantPrefix != "" && plan.clientPrefix.String() != tt.wantPrefix {
+				t.Fatalf("clientPrefix = %v, want %s", plan.clientPrefix, tt.wantPrefix)
 			}
 			if plan.serverMode != tt.serverMode {
 				t.Fatalf("serverMode = %v, want %v", plan.serverMode, tt.serverMode)

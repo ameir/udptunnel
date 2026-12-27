@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+* The default TUN device name is now `udpt%d` (`udpt0`, `udpt1`, ...) instead
+  of the kernel's `tun%d`, keeping the daemon's interface distinct from other
+  TUN devices on the host.
+
 ## [0.0.2] - 2026-12-24
 
 Release-readiness pass: documentation, tests, a reproducible benchmark against
@@ -18,9 +26,6 @@ breaking configuration rename.
 * A pinned host route to the server so replacing the default route with the
   tunnel does not loop the outer UDP packets.
 * GSO/GRO batching (`UDP_SEGMENT`/`UDP_GRO`) and a batched TUN for throughput.
-* The default TUN device name is now `udpt%d` (`udpt0`, `udpt1`, ...) instead
-  of the kernel's `tun%d`, keeping the daemon's interface distinct from other
-  TUN devices on the host.
 * `build.sh` for static Linux amd64/armv7/arm64 release binaries.
 * `docs/BENCHMARKS.md`: measured throughput comparison with `wireguard-go`
   (userspace), with methodology, environment, caveats, and reproduce commands.
@@ -50,8 +55,10 @@ breaking configuration rename.
   ceiling and retransmits ~35% fewer segments for the same goodput, while
   keeping its ~1.8x lossless throughput advantage. The router script sets the
   same value at runtime for traffic the router itself terminates, next to its
-  `modprobe tun`, and clamps forwarded TCP MSS to `TUN_MTU - 40` so LAN
-  clients on 1500-byte MTU links do not hit an MTU/PMTUD blackhole.
+  `modprobe tun`.
+* The router script clamps forwarded TCP MSS to `TUN_MTU - 40` in both
+  directions, so LAN clients on 1500-byte MTU links do not hit an MTU/PMTUD
+  blackhole.
 * Challenge tokens now carry a `p1:` version marker, and the auth reply to a
   challenge may carry an optional preferred IPv4 as a fifth field
   (`auth|<secret>|<nonce>|<token>|<preferredIPv4>`). A client that already

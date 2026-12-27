@@ -555,18 +555,27 @@ func (t *tunnel) run(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 
+			// assigned is true once the server has answered with an assign.
+			// On Android it stays false until then even though preferredPrefix
+			// is already configured on the VPN interface: the retry timer must
+			// start at retryInterval (2s) so a lost first assign is retried
+			// promptly instead of after a full heartbeat (30s).
 			var assigned bool
 			// current is the prefix last applied to the device. A restarted
 			// server may hand a client back its previous address (stated as a
 			// preferred IPv4 in the challenge reply) or a different one;
 			// adopting a changed address is what keeps the tunnel working
-			// without a manual client restart.
+			// without a manual client restart. On Android the VpnService owns
+			// the interface address, so current stays at preferredPrefix and
+			// is never overwritten by an assignment.
 			var current netip.Prefix
+			// preferred is what the challenge reply offers to the server. On
+			// Android it is the address already configured by VpnService, even
+			// before the first assign arrives.
+			var preferred netip.Prefix
 			if t.androidTunSocket != "" && t.preferredPrefix.IsValid() {
-				// Android already gave the VPN interface this address, so offer it
-				// as the preferred address in the first challenge reply.
 				current = t.preferredPrefix
-				assigned = true
+				preferred = t.preferredPrefix
 			}
 
 			ack := newAckWatch(ackTimeout, beatInterval)
@@ -610,7 +619,7 @@ func (t *tunnel) run(ctx context.Context) {
 						continue
 					}
 					ack.replied()
-					msg := authChallengeReply(t.secret, ch.nonce, ch.token, ch.supportsPreferred, assigned, current)
+					msg := authChallengeReply(t.secret, ch.nonce, ch.token, ch.supportsPreferred, preferred)
 					if _, err := sock.WriteToUDPAddrPort([]byte(msg), raddr.AddrPort()); err != nil && !isDone(runCtx) {
 						t.log.Printf("client auth challenge send error: %v", err)
 					}
@@ -635,21 +644,27 @@ func (t *tunnel) run(ctx context.Context) {
 					t.setAuthNonce("")
 					changed := assignmentChanged(assigned, current, prefix)
 					if t.androidTunSocket != "" {
-						t.applyLocalAddr(prefix.Addr().String())
-						if changed && assigned {
+						first := !assigned
+						if !preferred.IsValid() {
+							// No TunnelAddress was configured, so nothing is
+							// fixed on the interface: adopt the assignment.
+							t.applyLocalAddr(prefix.Addr().String())
+							preferred, current = prefix, prefix
+						} else if prefix != current {
+							// The VpnService address is fixed; do not overwrite
+							// it, and keep offering it as the preferred address
+							// so later challenge replies stay consistent.
 							t.log.Printf("warning: server assigned %s but Android VPN interface has %s", prefix, current)
 						}
-						if !changed {
-							continue
-						}
-						if !assigned {
+						if first {
 							resetTimer(beatInterval)
+							t.log.Printf("server assigned tunnel address %s (Android VPN interface is %s)", prefix, current)
 						}
-						current, assigned = prefix, true
-						t.log.Printf("server assigned tunnel address %s (Android VPN interface is fixed)", prefix)
+						assigned = true
 						request = "heartbeat"
 						continue
 					}
+					request = "heartbeat"
 					if !changed {
 						continue
 					}
@@ -665,7 +680,8 @@ func (t *tunnel) run(ctx context.Context) {
 						resetTimer(beatInterval)
 					}
 					t.applyLocalAddr(prefix.Addr().String())
-					current, assigned = prefix, true
+					current, preferred = prefix, prefix
+					assigned = true
 					t.log.Printf("applied assigned tunnel address %s", prefix)
 					request = "heartbeat"
 				case reason := <-t.denyCh:
@@ -912,9 +928,9 @@ func (t *tunnel) forwardInbound(ctx context.Context, iface tun.PacketWriter, soc
 	// GRO.Flush writes a GSO super-packet. If the device cannot accept GSO
 	// (Android VpnService's plain TUN), coalescing would make every write
 	// fail with ErrUnsupportedGSO and drop the packets, so skip GRO entirely.
+	// tun.GRO only ever emits GSOTCPv4, so that is the only capability to ask.
 	groSupported := true
-	if gsoChecker != nil && !gsoChecker.SupportsGSO(tun.GSOTCPv4) &&
-		!gsoChecker.SupportsGSO(tun.GSOUDPv4) {
+	if gsoChecker != nil && !gsoChecker.SupportsGSO(tun.GSOTCPv4) {
 		groSupported = false
 	}
 
@@ -1037,13 +1053,15 @@ func assignmentChanged(assigned bool, current, next netip.Prefix) bool {
 // authChallengeReply builds the client's auth reply to a challenge received
 // from the server: the challenge's nonce and token. When the token announces
 // that the server supports a preferred IPv4 (the challengeTokenPrefix
-// marker) and the client already applied an address, the reply also carries
-// that address as a fifth field, so a restarted server can hand it back
-// instead of reallocating from the start of the pool.
-func authChallengeReply(secret, nonce, token string, supportsPreferred bool, assigned bool, current netip.Prefix) string {
+// marker) and the client has an address to offer, the reply also carries that
+// address as a fifth field, so a restarted server can hand it back instead of
+// reallocating from the start of the pool. preferred is only valid once there
+// is an address to offer: on Android from the start (VpnService already
+// configured it), otherwise after the first assignment.
+func authChallengeReply(secret, nonce, token string, supportsPreferred bool, preferred netip.Prefix) string {
 	msg := authPrefix + secret + "|" + nonce + "|" + token
-	if supportsPreferred && assigned && current.IsValid() {
-		msg += "|" + current.Addr().String()
+	if supportsPreferred && preferred.IsValid() {
+		msg += "|" + preferred.Addr().String()
 	}
 	return msg
 }

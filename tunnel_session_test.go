@@ -1037,3 +1037,31 @@ func TestMatchAuthHeartbeatMalformedPayload(t *testing.T) {
 		})
 	}
 }
+
+// TestAuthNonceWindow pins the bounded recent-nonce window: the last three
+// nonces are accepted (so a reply to a just-rotated retry still lands), an
+// older one is evicted, and an empty nonce clears the window.
+func TestAuthNonceWindow(t *testing.T) {
+	tun := &tunnel{log: discardLogger{}}
+	for _, n := range []string{"n1", "n2", "n3"} {
+		tun.setAuthNonce(n)
+	}
+	for _, n := range []string{"n1", "n2", "n3"} {
+		if !tun.checkAuthNonce(n) {
+			t.Fatalf("nonce %q rejected while in the window", n)
+		}
+	}
+	tun.setAuthNonce("n4")
+	if tun.checkAuthNonce("n1") {
+		t.Fatal("evicted nonce n1 was accepted")
+	}
+	for _, n := range []string{"n2", "n3", "n4"} {
+		if !tun.checkAuthNonce(n) {
+			t.Fatalf("nonce %q rejected after rotation", n)
+		}
+	}
+	tun.setAuthNonce("")
+	if tun.checkAuthNonce("n4") {
+		t.Fatal("nonce accepted after the window was cleared")
+	}
+}

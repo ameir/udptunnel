@@ -89,9 +89,13 @@ type TunnelConfig struct {
 
 	// TunnelAddress is the private IPv4 address for the local endpoint.
 	//
-	// This field is required in server mode. In client mode it is ignored: the
-	// server owns the address pool, assigns an address to this client's
-	// secret, and the client applies whatever it is given.
+	// This field is required in server mode. In client mode the server owns the
+	// address pool, assigns an address to this client's secret, and the client
+	// applies whatever it is given. A value left in a client config is logged
+	// and ignored, except for an Android client (AndroidTunSocket set), where it
+	// must be the IPv4 CIDR already configured on the VpnService interface and
+	// malformed input is a startup error: the client offers that address as its
+	// preferred address so the server hands back the same one.
 	TunnelAddress string
 
 	// TunnelNetwork is the private IPv4 subnet (CIDR) shared by the endpoints,
@@ -273,7 +277,9 @@ func loadConfig(conf string) (tunn *tunnel, logger *log.Logger, closer func() er
 
 	// TunnelAddress is only meaningful in server mode. A client is given its
 	// address by the server, so a stale or malformed value left in a client
-	// config must not abort startup for a field that has no effect.
+	// config must not abort startup for a field that has no effect. An Android
+	// client is the exception: its value is the VpnService interface CIDR, and
+	// planConfig has already rejected a malformed one.
 	if plan.serverMode && config.TunnelAddress != "" {
 		if ip, err := netip.ParseAddr(config.TunnelAddress); err != nil || !ip.Is4() {
 			logger.Fatalf("private tunnel address must be valid IPv4 address")
@@ -364,10 +370,15 @@ func planConfig(config *TunnelConfig) (configPlan, error) {
 		if _, err := validateSecret(config.Secret); err != nil {
 			return configPlan{}, fmt.Errorf("invalid Secret: %v", err)
 		}
-		if config.TunnelAddress != "" {
+		// TunnelAddress only has an effect in client mode for Android: the
+		// VpnService already configured the interface with this CIDR and the
+		// client offers it as its preferred address. For any other client the
+		// field is inert, so a stale or malformed value must not abort startup
+		// (loadConfig logs it and ignores it).
+		if config.TunnelAddress != "" && config.AndroidTunSocket != "" {
 			pref, err := netip.ParsePrefix(config.TunnelAddress)
 			if err != nil || !pref.Addr().Is4() {
-				return configPlan{}, fmt.Errorf("client TunnelAddress must be an IPv4 CIDR such as 10.10.10.2/24")
+				return configPlan{}, fmt.Errorf("client TunnelAddress must be an IPv4 CIDR such as 10.10.10.2/24 when AndroidTunSocket is set")
 			}
 			plan.clientPrefix = pref
 		}

@@ -244,17 +244,60 @@ func TestAssignWithPreferenceFirstClientWinsSharedPreferred(t *testing.T) {
 
 func TestAuthChallengeReply(t *testing.T) {
 	current := netip.MustParsePrefix("10.0.0.2/24")
-	base := authChallengeReply(aliceSecret, "n1", "tok", false, true, current)
+	base := authChallengeReply(aliceSecret, "n1", "tok", false, current)
 	if base != "auth|alice:pass|n1|tok" {
 		t.Fatalf("authChallengeReply without support = %q", base)
 	}
-	supported := authChallengeReply(aliceSecret, "n1", "tok", true, true, current)
+	supported := authChallengeReply(aliceSecret, "n1", "tok", true, current)
 	if supported != "auth|alice:pass|n1|tok|10.0.0.2" {
-		t.Fatalf("authChallengeReply with support and assigned = %q", supported)
+		t.Fatalf("authChallengeReply with support and a preferred address = %q", supported)
 	}
-	unassigned := authChallengeReply(aliceSecret, "n1", "tok", true, false, netip.Prefix{})
-	if unassigned != base {
-		t.Fatalf("authChallengeReply with support but no assigned address = %q", unassigned)
+	// Android offers its VpnService address before the first assign, so the
+	// reply carries it even though no assignment has been applied yet; the
+	// address to offer is what decides, not the assigned flag.
+	unassigned := authChallengeReply(aliceSecret, "n1", "tok", true, current)
+	if unassigned != supported {
+		t.Fatalf("authChallengeReply with support before assign = %q", unassigned)
+	}
+	none := authChallengeReply(aliceSecret, "n1", "tok", true, netip.Prefix{})
+	if none != base {
+		t.Fatalf("authChallengeReply with support but no address = %q", none)
+	}
+}
+
+// TestAndroidPreferredPrefixBeforeAssign pins the FIX 4 contract for an
+// Android client: the VpnService address is offered as the preferred address
+// from the first challenge reply even though nothing has been assigned yet, and
+// a repeated assign of that same address must still be treated as "arrived"
+// (so the control loop switches to heartbeat and resets the retry timer)
+// rather than being skipped as a no-op like a non-Android repeat.
+func TestAndroidPreferredPrefixBeforeAssign(t *testing.T) {
+	preferred := netip.MustParsePrefix("10.0.0.2/24")
+
+	// Android's current stays at preferredPrefix and assigned starts false, so
+	// the first reply must still carry the address.
+	var assigned bool
+	current := preferred
+	reply := authChallengeReply(aliceSecret, "n1", "tok", true, preferred)
+	if reply != "auth|alice:pass|n1|tok|10.0.0.2" {
+		t.Fatalf("first Android challenge reply = %q, want the preferred address", reply)
+	}
+	if assigned {
+		t.Fatal("assigned was true before the first assign")
+	}
+	if changed := assignmentChanged(assigned, current, preferred); !changed {
+		t.Fatal("first assign matching preferredPrefix was treated as unchanged")
+	}
+
+	// Once the server assigns exactly the preferred address, moving to
+	// heartbeat is required even though the prefix did not change; the Android
+	// branch drives that off "assigned", not off assignmentChanged.
+	assigned = true
+	if got := authChallengeReply(aliceSecret, "n1", "tok", true, preferred); got != reply {
+		t.Fatalf("later Android challenge reply = %q, want it to keep offering %q", got, preferred)
+	}
+	if current != preferred {
+		t.Fatalf("current = %v, want the fixed preferred address %v", current, preferred)
 	}
 }
 

@@ -97,7 +97,8 @@ PID=$!
 # or an unreachable server would otherwise spin here with no diagnostic. The
 # readiness check is the interface itself, not a ping: the address is
 # assigned by the server and the device name is not fixed (TunnelDevice is
-# unset), so any tun* appearing in the daemon's fds means it got that far.
+# unset), so a "^iff:" line in the daemon's fdinfo means its TUN device
+# (udpt0, udpt1, ...) is open and it got that far.
 until grep -q '^iff:' /proc/${PID}/fdinfo/*; do
     if ! kill -0 "${PID}" 2>/dev/null; then
         echo "udptunnel exited unexpectedly, check /tmp/ut.log" >&2
@@ -127,12 +128,18 @@ iptables -t nat -A POSTROUTING -o "${TUN_DEV}" -j MASQUERADE
 # 1460 and full-size packets vanish in the tunnel. Clamp the MSS in both
 # directions from the tunnel device's MTU, idempotently: the script runs on
 # every boot and re-run through LuCI.
+#
+# Insert at position 1 rather than append, so the newest rule always wins. If
+# the MTU changed between runs, the -C check for the new MSS fails and the new
+# rule is inserted ahead of the stale one; once the new MSS is present the
+# check succeeds and a re-run adds nothing. Bumping the MSS upwards is
+# acceptable, so no tcpmss range guard is needed.
 TUN_MTU="$(cat "/sys/class/net/${TUN_DEV}/mtu" 2>/dev/null || echo 1420)"
 TUN_MSS=$((TUN_MTU - 40))
 for mangle_dir in -o -i; do
     if ! iptables -t mangle -C FORWARD "$mangle_dir" "${TUN_DEV}" \
         -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "${TUN_MSS}" 2>/dev/null; then
-        iptables -t mangle -A FORWARD "$mangle_dir" "${TUN_DEV}" \
+        iptables -t mangle -I FORWARD 1 "$mangle_dir" "${TUN_DEV}" \
             -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "${TUN_MSS}"
     fi
 done
