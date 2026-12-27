@@ -47,7 +47,8 @@ breaking configuration rename.
   ceiling and retransmits ~35% fewer segments for the same goodput, while
   keeping its ~1.8x lossless throughput advantage. The router script sets the
   same value at runtime for traffic the router itself terminates, next to its
-  `modprobe tun`.
+  `modprobe tun`, and clamps forwarded TCP MSS to `TUN_MTU - 40` so LAN
+  clients on 1500-byte MTU links do not hit an MTU/PMTUD blackhole.
 * Challenge tokens now carry a `p1:` version marker, and the auth reply to a
   challenge may carry an optional preferred IPv4 as a fifth field
   (`auth|<secret>|<nonce>|<token>|<preferredIPv4>`). A client that already

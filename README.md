@@ -474,6 +474,17 @@ router, and it is still worth setting on the VPS for anything that terminates
 there. If the kernel has no BBR and no fq, leave both alone: udptunnel works
 unchanged and you keep the default CUBIC behaviour.
 
+### Clamp TCP MSS for forwarded LAN traffic ###
+
+LAN clients on a 1500-byte MTU network advertise TCP MSS 1460, while the
+tunnel device is 1420 (MSS 1380). Remote servers frequently drop the ICMP
+"fragmentation needed" that PMTUD relies on, so full-size packets disappear
+in the tunnel and websites stall intermittently while small requests work.
+The [router script](scripts/router/udptunnel.sh) clamps the MSS on forwarded
+SYN/SYN-ACK packets in both directions to `TUN_MTU - 40` (1380 for the
+default 1420-byte tunnel). Only forwarded LAN traffic is affected: the
+router's own connections already derive their MSS from the tunnel device.
+
 **Verify inside the namespace or container, not just on the host.** Some
 container runtimes give each container its own network namespace and do not
 inherit the host's `net.ipv4.tcp_congestion_control`; a new netns can fall back

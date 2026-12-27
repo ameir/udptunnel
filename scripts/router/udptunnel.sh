@@ -121,6 +121,23 @@ iptables -I FORWARD 1 -i "$lan" -o "${TUN_DEV}" -j ACCEPT
 # goes down, LAN clients no longer get internet access via the ISP default gw.
 iptables -t nat -A POSTROUTING -o "${TUN_DEV}" -j MASQUERADE
 
+# LAN interfaces are usually MTU 1500 while the tunnel device is smaller
+# (1420 by default). Remote servers commonly drop the ICMP "frag needed" that
+# PMTUD relies on, so without clamping a LAN client's TCP SYN advertises MSS
+# 1460 and full-size packets vanish in the tunnel. Clamp the MSS in both
+# directions from the tunnel device's MTU, idempotently: the script runs on
+# every boot and re-run through LuCI.
+TUN_MTU="$(cat "/sys/class/net/${TUN_DEV}/mtu" 2>/dev/null || echo 1420)"
+TUN_MSS=$((TUN_MTU - 40))
+for mangle_dir in -o -i; do
+    if ! iptables -t mangle -C FORWARD "$mangle_dir" "${TUN_DEV}" \
+        -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "${TUN_MSS}" 2>/dev/null; then
+        iptables -t mangle -A FORWARD "$mangle_dir" "${TUN_DEV}" \
+            -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "${TUN_MSS}"
+    fi
+done
+echo "clamped forwarded TCP MSS to ${TUN_MSS} on ${TUN_DEV}"
+
 # "default dev <tun>" rather than "via <gateway>": it is a point-to-point
 # link, the kernel does not need the gateway once the peer is reachable, and
 # it avoids assuming which address the peer has.
