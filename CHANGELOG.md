@@ -18,6 +18,9 @@ breaking configuration rename.
 * A pinned host route to the server so replacing the default route with the
   tunnel does not loop the outer UDP packets.
 * GSO/GRO batching (`UDP_SEGMENT`/`UDP_GRO`) and a batched TUN for throughput.
+* The default TUN device name is now `udpt%d` (`udpt0`, `udpt1`, ...) instead
+  of the kernel's `tun%d`, keeping the daemon's interface distinct from other
+  TUN devices on the host.
 * `build.sh` for static Linux amd64/armv7/arm64 release binaries.
 * `docs/BENCHMARKS.md`: measured throughput comparison with `wireguard-go`
   (userspace), with methodology, environment, caveats, and reproduce commands.

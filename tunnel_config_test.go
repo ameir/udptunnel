@@ -224,6 +224,15 @@ func TestTunnelDevicePrefersActualName(t *testing.T) {
 	}
 }
 
+func TestTunOpenName(t *testing.T) {
+	if got := (&tunnel{}).tunOpenName(); got != "udpt%d" {
+		t.Fatalf("tunOpenName() with no configured name = %q, want udpt%%d", got)
+	}
+	if got := (&tunnel{tunDevName: "mytun"}).tunOpenName(); got != "mytun" {
+		t.Fatalf("tunOpenName() with configured name = %q, want mytun", got)
+	}
+}
+
 func TestPlanConfig(t *testing.T) {
 	u := func(v uint) *uint { return &v }
 

@@ -83,7 +83,8 @@ type TunnelConfig struct {
 	// TunnelDevice is the name of the TUN device.
 	//
 	// This field is optional.
-	// The default value is some device name assigned by the operating system.
+	// The default is the kernel-numbered pattern "udpt%d", which creates
+	// udpt0, udpt1, ... as needed.
 	TunnelDevice string
 
 	// TunnelAddress is the private IPv4 address for the local endpoint.

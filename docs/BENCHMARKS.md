@@ -244,7 +244,7 @@ each was measured and reverted, because the actual gap was CUBIC-vs-BBR on the
 endpoints, not a udptunnel datapath defect:
 
 * capping `gsoChunkLimit` to 1, 4, 8 and 16 segments;
-* server `tun0` `txqueuelen` 500 vs 5000;
+* server `udpt0` `txqueuelen` 500 vs 5000;
 * `EnableGsoGro: false`;
 * dropping `EINTR` from the transient send-error retry set;
 * TUN MTU 1280 and 1380 instead of 1420.

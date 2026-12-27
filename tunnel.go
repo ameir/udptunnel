@@ -37,10 +37,10 @@ type logger interface {
 
 type tunnel struct {
 	server bool
-	// tunDevName is the configured device name, which is empty when the kernel
-	// picks one. tunDev is the name actually in use, recorded once the device
-	// exists; route decisions must use it, because a kernel-assigned name is
-	// never the empty configured value.
+	// tunDevName is the configured device name, which is empty when the default
+	// pattern (udpt%d) is used. tunDev is the name actually in use, recorded
+	// once the device exists; route decisions must use it, because a
+	// kernel-assigned name is never the empty configured value.
 	tunDevName        string
 	tunDev            string
 	tunMTU            int
@@ -294,6 +294,21 @@ func (discardLogger) Printf(string, ...interface{}) {}
 // serverClientStaleTimeout defines how long before an inactive client session is removed by the server.
 const serverClientStaleTimeout = 90 * time.Second
 
+// defaultTunDeviceName is the pattern passed to TUNSETIFF when TunnelDevice is
+// unset. The kernel's %d suffix makes it pick the first free udptN (udpt0,
+// udpt1, ...), which keeps the daemon's device distinct from the tunN devices
+// other software on the host creates.
+const defaultTunDeviceName = "udpt%d"
+
+// tunOpenName returns the name to pass to tun.Open: the configured device name,
+// or the kernel-numbered default pattern when none is configured.
+func (t *tunnel) tunOpenName() string {
+	if t.tunDevName != "" {
+		return t.tunDevName
+	}
+	return defaultTunDeviceName
+}
+
 // defaultTunnelMTU is the safe default across tunnels and PPPoE paths. The
 // largest MTU that avoids outer fragmentation on a clean 1500-byte path is
 // 1472 (1500 - 20 IP - 8 UDP), and that is what a caller can set via the MTU
@@ -404,7 +419,7 @@ func (t *tunnel) run(ctx context.Context) {
 			t.log.Fatalf("error receiving Android tun fd: %v", err)
 		}
 	} else {
-		iface, err = tun.Open(t.tunDevName, mtu)
+		iface, err = tun.Open(t.tunOpenName(), mtu)
 		if err != nil {
 			t.log.Fatalf("error creating tun device: %v", err)
 		}

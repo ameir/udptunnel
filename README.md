@@ -207,13 +207,13 @@ tunnel subnet. It does not touch the default route, so by default only
 is left to the operator.
 
 To send all traffic through the tunnel, replace the default route with the TUN
-device. The device name is chosen by the kernel unless `TunnelDevice` is set, so
-look it up first:
+device. The device is named `udpt0` (then `udpt1`, ...) unless `TunnelDevice`
+is set, so look it up first:
 
 ```
 root@client.example.com $ ip route show default
 default via 192.168.1.1 dev eth0 proto dhcp metric 100
-root@client.example.com $ ip route replace default dev tun0
+root@client.example.com $ ip route replace default dev udpt0
 ```
 
 A point-to-point TUN device needs no gateway: the next hop is the device
@@ -266,8 +266,8 @@ field names are ignored rather than rejected, so check the daemon's
 `loaded config` startup log if a setting seems to have no effect):
 
 * `LogFile`: Optional path for daemon logs. Logs go to stderr when omitted.
-* `TunnelDevice`: Optional TUN device name. The kernel chooses a name when
-  omitted.
+* `TunnelDevice`: Optional TUN device name. When omitted, the kernel-numbered
+  default `udpt%d` is used, which creates `udpt0`, `udpt1`, ... as needed.
 * `TunnelAddress`: The private IPv4 address of the server's tunnel device.
   Required in server mode and must be a host address inside `TunnelNetwork`,
   not the network or broadcast address. In client mode it is optional and may
